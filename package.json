@@ -7,7 +7,7 @@
     "build": "next build",
     "start": "next start",
     "lint": "eslint",
-    "test": "bun src/lib/workspace/compose-graph.test.ts",
+    "test": "bun src/lib/security/security.test.ts && bun src/lib/workspace/compose-graph.test.ts && bun src/lib/workspace/graph-engine.test.ts",
     "db:generate": "drizzle-kit generate",
     "db:migrate": "bun src/lib/db/migrate.ts",
     "db:studio": "drizzle-kit studio"

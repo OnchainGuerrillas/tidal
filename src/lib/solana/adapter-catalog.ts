@@ -472,8 +472,8 @@ const JUPITER_SWAP_ENTRY: AdapterCatalogEntry = {
       key: "slippageBps",
       kind: "number",
       label: "Max slippage (basis points)",
-      min: 0,
-      max: 10000,
+      min: 1,
+      max: 500,
       default: 50,
       required: false,
     },
@@ -512,17 +512,31 @@ export const ADAPTER_CATALOG_ITEMS: NodeCatalogItem[] =
 
 /**
  * Convert a decimal user-entered amount (e.g., 0.01 SOL) into a base-unit
- * BigInt (e.g., 10_000_000n lamports) using the entry's inputDecimals.
+ * BigInt (e.g., 10_000_000n lamports) using string-based fixed-point scaling
+ * to avoid IEEE-754 float drift and MAX_SAFE_INTEGER precision loss.
  * Returns null if the value isn't a positive finite number.
  */
 export function decimalToBaseUnits(
   decimalAmount: number,
   decimals: number,
 ): bigint | null {
-  if (!Number.isFinite(decimalAmount) || decimalAmount < 0) return null;
-  // Multiply with rounding to avoid float drift (0.1 + 0.2 -> 0.300...4).
-  // Math.round(decimal * 10^decimals) gives an integer in base units.
-  const scaled = Math.round(decimalAmount * Math.pow(10, decimals));
-  if (!Number.isFinite(scaled) || scaled < 0) return null;
-  return BigInt(scaled);
+  if (
+    !Number.isFinite(decimalAmount) ||
+    decimalAmount <= 0 ||
+    !Number.isInteger(decimals) ||
+    decimals < 0 ||
+    decimals > 18
+  ) {
+    return null;
+  }
+  // Format with exact `decimals` fractional digits (rounded to nearest base unit)
+  // so scientific notation (e.g. 1e-7) and float tails (0.1 + 0.2) normalize cleanly.
+  const fixed = decimalAmount.toFixed(decimals);
+  const [wholePart, fracPart = ""] = fixed.split(".");
+  if (!/^\d+$/.test(wholePart) || (fracPart.length > 0 && !/^\d+$/.test(fracPart))) {
+    return null;
+  }
+  const combined = `${wholePart}${fracPart.padEnd(decimals, "0").slice(0, decimals)}`;
+  const result = BigInt(combined);
+  return result > 0n ? result : null;
 }

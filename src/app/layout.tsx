@@ -31,17 +31,17 @@ export default function RootLayout({
       <body className="flex h-screen flex-col overflow-hidden">
         <PrivyProvider>
           <ChainStateSignalProvider>
-            <RunStatusProvider>
-              <TooltipProvider>
-                <PreferenceProfileProvider>
-                  <WorkspaceProvider>
+            <TooltipProvider>
+              <PreferenceProfileProvider>
+                <WorkspaceProvider>
+                  <RunStatusProvider>
                     <SidePanelProvider>
                       <AppShell>{children}</AppShell>
                     </SidePanelProvider>
-                  </WorkspaceProvider>
-                </PreferenceProfileProvider>
-              </TooltipProvider>
-            </RunStatusProvider>
+                  </RunStatusProvider>
+                </WorkspaceProvider>
+              </PreferenceProfileProvider>
+            </TooltipProvider>
           </ChainStateSignalProvider>
         </PrivyProvider>
       </body>

@@ -135,7 +135,32 @@ export function strategyNodeFromAdapter(params: {
     );
   }
   const item = entry.catalogItem;
-  const inputAsset = item.supportedInputAssets[0];
+  const widgetInputAsset =
+    typeof params.widgetValues?.inputAsset === "string" &&
+    params.widgetValues.inputAsset.length > 0
+      ? params.widgetValues.inputAsset
+      : undefined;
+  const widgetOutputAsset =
+    typeof params.widgetValues?.outputAsset === "string" &&
+    params.widgetValues.outputAsset.length > 0
+      ? params.widgetValues.outputAsset
+      : undefined;
+
+  // Dynamic swap adapters store "selected" as a catalog placeholder — resolve
+  // the concrete asset symbol from widgetValues so AI-composed nodes render
+  // real symbols and can be wired on the canvas immediately.
+  const inputAsset = widgetInputAsset ?? item.supportedInputAssets[0];
+  const acceptedAssets = widgetInputAsset
+    ? [widgetInputAsset]
+    : [...item.supportedInputAssets];
+  const outputAsset =
+    entry.outputAsset === "selected"
+      ? (widgetOutputAsset ??
+        (entry.widgets.find((w) => w.key === "outputAsset")?.default as
+          | string
+          | undefined) ??
+        "USDC")
+      : entry.outputAsset;
 
   return {
     id: newId(params.catalogItemId),
@@ -148,12 +173,12 @@ export function strategyNodeFromAdapter(params: {
       protocol: item.protocolLabel ?? item.title,
       action: entry.actionLabel,
       inputAsset,
-      acceptedAssets: [...item.supportedInputAssets],
+      acceptedAssets,
       outputs: [
         {
           id: entry.primaryHandleId,
           label: entry.primaryHandleLabel,
-          asset: entry.outputAsset,
+          asset: outputAsset,
           kind: "primary",
           compatibleNodeTypes: ["amount", "strategy", "split", "destination"],
           amountLabel: params.sourceAmountLabel,
@@ -193,10 +218,13 @@ const TEMPLATES: Record<StrategyIntent, StrategyTemplate> = {
     summary: ({ sourceAmount }) =>
       `Stake ${lamportsToSolLabel(sourceAmount)} into JitoSOL via the Jito stake pool. Liquid staking position with MEV tips.`,
     build: ({ sourceAmount }) => {
+      const amountSol = Number(sourceAmount) / 1_000_000_000;
+      const widgets = { amount: amountSol };
       const node = strategyNodeFromAdapter({
         catalogItemId: JITO_ID,
         position: { x: 320, y: 240 },
         sourceAmountLabel: lamportsToSolLabel(sourceAmount),
+        widgetValues: widgets,
       });
       return {
         nodes: [node],
@@ -206,7 +234,7 @@ const TEMPLATES: Record<StrategyIntent, StrategyTemplate> = {
             id: node.id,
             kind: "adapter",
             catalogItemId: JITO_ID,
-            widgets: {},
+            widgets,
             sourceAmount,
           },
         ],
@@ -231,10 +259,13 @@ const TEMPLATES: Record<StrategyIntent, StrategyTemplate> = {
     summary: ({ sourceAmount }) =>
       `Supply ${rawUsdcToUsdcLabel(sourceAmount)} into the Kamino main market USDC reserve. Variable supply APY.`,
     build: ({ sourceAmount }) => {
+      const amountUsdc = Number(sourceAmount) / 1_000_000;
+      const widgets = { amount: amountUsdc };
       const node = strategyNodeFromAdapter({
         catalogItemId: KAMINO_ID,
         position: { x: 320, y: 240 },
         sourceAmountLabel: rawUsdcToUsdcLabel(sourceAmount),
+        widgetValues: widgets,
       });
       return {
         nodes: [node],
@@ -244,7 +275,7 @@ const TEMPLATES: Record<StrategyIntent, StrategyTemplate> = {
             id: node.id,
             kind: "adapter",
             catalogItemId: KAMINO_ID,
-            widgets: {},
+            widgets,
             sourceAmount,
           },
         ],

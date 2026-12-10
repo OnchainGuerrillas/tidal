@@ -71,6 +71,11 @@ export type ExecutableEdge = {
    */
   sourceHandle?: string;
   target: string;
+  /**
+   * Canonical asset symbol carried by this edge (e.g. "SOL", "USDC", "JitoSOL").
+   * Used by executeGraph to reject heterogeneous fan-in before summing base units.
+   */
+  asset?: string;
 };
 
 export type NodeRunInput = {
@@ -89,6 +94,10 @@ export type NodeRunResult = {
    * nodes (split, etc.) leave this undefined.
    */
   txSignature?: string;
+  /**
+   * All confirmed signatures produced by multi-tx adapters in execution order.
+   */
+  txSignatures?: string[];
 };
 
 /**
@@ -162,7 +171,7 @@ export function topoSort(
   return sorted.length === nodes.length ? sorted : null;
 }
 
-type ParentEdge = { source: string; sourceHandle: string };
+type ParentEdge = { source: string; sourceHandle: string; asset?: string };
 
 function getParentEdges(
   nodeId: string,
@@ -173,6 +182,7 @@ function getParentEdges(
     .map((e) => ({
       source: e.source,
       sourceHandle: e.sourceHandle ?? DEFAULT_HANDLE,
+      asset: e.asset,
     }));
 }
 
@@ -206,8 +216,9 @@ function executeSplit(
   node: SplitExecutableNode,
   inputAmount: bigint,
 ): NodeRunResult {
-  const totalRatio = node.splitA + node.splitB;
-  // Defensive: avoid division by zero on a misconfigured split.
+  const safeA = Number.isFinite(node.splitA) ? Math.max(0, node.splitA) : 0;
+  const safeB = Number.isFinite(node.splitB) ? Math.max(0, node.splitB) : 0;
+  const totalRatio = safeA + safeB;
   if (totalRatio <= 0) {
     return {
       outputs: new Map([
@@ -216,9 +227,7 @@ function executeSplit(
       ]),
     };
   }
-  // BigInt arithmetic avoids float precision loss on token amounts.
-  // Multiply first, then divide, so we don't lose digits prematurely.
-  const aRatio = BigInt(Math.round(node.splitA));
+  const aRatio = BigInt(Math.round(safeA));
   const total = BigInt(Math.round(totalRatio));
   const aAmount = (inputAmount * aRatio) / total;
   const bAmount = inputAmount - aAmount;
@@ -309,6 +318,24 @@ export async function* executeGraph(params: {
         inputAmount = node.sourceAmount;
       }
     } else {
+      // Guard against heterogeneous fan-in: never sum base units across
+      // different assets/decimals (e.g., 9-decimal SOL + 6-decimal USDC).
+      const incomingAssets = new Set(
+        parentEdges
+          .map((e) => e.asset)
+          .filter((a): a is string => typeof a === "string" && a.length > 0),
+      );
+      if (incomingAssets.size > 1) {
+        failed.add(nodeId);
+        yield {
+          kind: "node-failed",
+          nodeId,
+          error: `cannot merge incompatible assets (${Array.from(incomingAssets).join(" + ")}) into one node`,
+          timestamp: Date.now(),
+        };
+        continue;
+      }
+
       for (const edge of parentEdges) {
         const parentOutputs = outputs.get(edge.source);
         if (!parentOutputs) continue;

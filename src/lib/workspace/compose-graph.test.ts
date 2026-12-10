@@ -75,8 +75,8 @@ test("swap -> supply chain: compatible, laid out left-to-right", () => {
   assert.deepEqual(xs, [200, 560]); // depth 0 and depth 1
 });
 
-// 3. Asset mismatch is advisory: still valid, but warned.
-test("asset mismatch warns without failing", () => {
+// 3. Asset mismatch is fatal: invalid graph does not materialize.
+test("asset mismatch is rejected as a hard error", () => {
   const out = buildComposeGraph({
     nodes: [
       { ref: "a", catalogItemId: "jito-sol-stake", widgets: { amount: 0.1 } },
@@ -87,9 +87,9 @@ test("asset mismatch warns without failing", () => {
     rationale: "y",
     riskTier: "Shallows",
   });
-  assert.equal(out.valid, true);
-  assert.equal(out.warnings.length, 1);
-  assert.match(out.warnings[0] ?? "", /outputs JitoSOL but/);
+  assert.equal(out.valid, false);
+  assert.equal(out.mutations.length, 0);
+  assert.match(out.errors[0] ?? "", /outputs JitoSOL but/);
 });
 
 // 4. Cycle is fatal.

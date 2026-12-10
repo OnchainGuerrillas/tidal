@@ -5,91 +5,155 @@ import {
   useCallback,
   useContext,
   useMemo,
+  useRef,
   useState,
   type ReactNode,
 } from "react";
 
 import type { GraphExecutionEvent } from "@/lib/workspace/graph-exec";
+import { useWorkspace } from "@/providers/workspace-provider";
 
 export type RunNodeStatus = "running" | "succeeded" | "failed" | "skipped";
 
 type RunStatusValue = {
-  /**
-   * Per-node status from the most recent (or in-flight) graph run.
-   * Empty until a run starts. Persisted across renders until the next
-   * `graph-started` event resets it, so users see the final state on
-   * each node after a run completes.
-   */
+  /** Per-node status for the currently active workspace. */
   statusByNodeId: ReadonlyMap<string, RunNodeStatus>;
-  /**
-   * Update the map from a single GraphExecutionEvent. Run handlers
-   * call this inside their event consumption loop. `graph-started`
-   * clears the map; node lifecycle events set the corresponding node's
-   * status.
-   */
-  applyEvent: (event: GraphExecutionEvent) => void;
-  /**
-   * Manually clear all statuses. Useful for "Run again" buttons that
-   * want a clean slate before re-running.
-   */
-  reset: () => void;
+  /** True while ANY graph execution is actively running. */
+  isAnyRunActive: boolean;
+  /** Workspace ID currently executing, if any. */
+  runningWorkspaceId: string | null;
+  /** Latest streamed events for the currently active workspace. */
+  activeEvents: GraphExecutionEvent[];
+  /** Acquire the global execution lock; returns AbortController or null if already running. */
+  beginRun: (workspaceId: string) => AbortController | null;
+  /** Cancel the active run cleanly at the next node boundary. */
+  cancelActiveRun: () => void;
+  /** Release the global execution lock after run completion. */
+  endRun: (workspaceId: string) => void;
+  /** Update per-workspace node status and event stream from a GraphExecutionEvent. */
+  applyEvent: (event: GraphExecutionEvent, workspaceId?: string) => void;
+  /** Clear run status for the active (or specified) workspace. */
+  reset: (workspaceId?: string) => void;
 };
 
 const RunStatusContext = createContext<RunStatusValue | null>(null);
+const EMPTY_MAP: ReadonlyMap<string, RunNodeStatus> = new Map();
+const EMPTY_EVENTS: GraphExecutionEvent[] = [];
 
 export function RunStatusProvider({ children }: { children: ReactNode }) {
-  const [statusByNodeId, setStatusByNodeId] = useState<
-    ReadonlyMap<string, RunNodeStatus>
-  >(() => new Map());
+  const { workspace } = useWorkspace();
+  const activeWorkspaceId = workspace.id;
 
-  const reset = useCallback(() => {
-    setStatusByNodeId(new Map());
+  const [statusByWorkspace, setStatusByWorkspace] = useState<
+    Record<string, Map<string, RunNodeStatus>>
+  >({});
+  const [eventsByWorkspace, setEventsByWorkspace] = useState<
+    Record<string, GraphExecutionEvent[]>
+  >({});
+  const [runningWorkspaceId, setRunningWorkspaceId] = useState<string | null>(
+    null,
+  );
+
+  const runningRef = useRef<string | null>(null);
+  const abortControllerRef = useRef<AbortController | null>(null);
+
+  const beginRun = useCallback((workspaceId: string): AbortController | null => {
+    if (runningRef.current !== null) {
+      return null;
+    }
+    const controller = new AbortController();
+    runningRef.current = workspaceId;
+    abortControllerRef.current = controller;
+    setRunningWorkspaceId(workspaceId);
+    setEventsByWorkspace((prev) => ({ ...prev, [workspaceId]: [] }));
+    return controller;
   }, []);
 
-  const applyEvent = useCallback((event: GraphExecutionEvent) => {
-    switch (event.kind) {
-      case "graph-started":
-        setStatusByNodeId(new Map());
-        return;
-      case "node-started":
-        setStatusByNodeId((current) => {
-          const next = new Map(current);
-          next.set(event.nodeId, "running");
-          return next;
-        });
-        return;
-      case "node-succeeded":
-        setStatusByNodeId((current) => {
-          const next = new Map(current);
-          next.set(event.nodeId, "succeeded");
-          return next;
-        });
-        return;
-      case "node-failed":
-        setStatusByNodeId((current) => {
-          const next = new Map(current);
-          next.set(event.nodeId, "failed");
-          return next;
-        });
-        return;
-      case "node-skipped":
-        setStatusByNodeId((current) => {
-          const next = new Map(current);
-          next.set(event.nodeId, "skipped");
-          return next;
-        });
-        return;
-      // graph-completed / graph-failed / graph-cancelled: leave the
-      // current per-node statuses in place so users see the final
-      // state of each node on the canvas after the run.
-      default:
-        return;
+  const cancelActiveRun = useCallback(() => {
+    abortControllerRef.current?.abort();
+  }, []);
+
+  const endRun = useCallback((workspaceId: string) => {
+    if (runningRef.current === workspaceId) {
+      runningRef.current = null;
+      abortControllerRef.current = null;
+      setRunningWorkspaceId(null);
     }
   }, []);
 
+  const reset = useCallback(
+    (workspaceId?: string) => {
+      const targetId = workspaceId ?? activeWorkspaceId;
+      setStatusByWorkspace((prev) => ({ ...prev, [targetId]: new Map() }));
+      setEventsByWorkspace((prev) => ({ ...prev, [targetId]: [] }));
+    },
+    [activeWorkspaceId],
+  );
+
+  const applyEvent = useCallback(
+    (event: GraphExecutionEvent, workspaceId?: string) => {
+      const targetId = workspaceId ?? activeWorkspaceId;
+
+      setEventsByWorkspace((prev) => ({
+        ...prev,
+        [targetId]: [...(prev[targetId] ?? []), event],
+      }));
+
+      switch (event.kind) {
+        case "graph-started":
+          setStatusByWorkspace((prev) => ({ ...prev, [targetId]: new Map() }));
+          return;
+        case "node-started":
+        case "node-succeeded":
+        case "node-failed":
+        case "node-skipped": {
+          const status: RunNodeStatus =
+            event.kind === "node-started"
+              ? "running"
+              : event.kind === "node-succeeded"
+                ? "succeeded"
+                : event.kind === "node-failed"
+                  ? "failed"
+                  : "skipped";
+          setStatusByWorkspace((prev) => {
+            const nextMap = new Map(prev[targetId] ?? []);
+            nextMap.set(event.nodeId, status);
+            return { ...prev, [targetId]: nextMap };
+          });
+          return;
+        }
+        default:
+          return;
+      }
+    },
+    [activeWorkspaceId],
+  );
+
+  const statusByNodeId = statusByWorkspace[activeWorkspaceId] ?? EMPTY_MAP;
+  const activeEvents = eventsByWorkspace[activeWorkspaceId] ?? EMPTY_EVENTS;
+
   const value = useMemo<RunStatusValue>(
-    () => ({ statusByNodeId, applyEvent, reset }),
-    [statusByNodeId, applyEvent, reset],
+    () => ({
+      statusByNodeId,
+      isAnyRunActive: runningWorkspaceId !== null,
+      runningWorkspaceId,
+      activeEvents,
+      beginRun,
+      cancelActiveRun,
+      endRun,
+      applyEvent,
+      reset,
+    }),
+    [
+      statusByNodeId,
+      runningWorkspaceId,
+      activeEvents,
+      beginRun,
+      cancelActiveRun,
+      endRun,
+      applyEvent,
+      reset,
+    ],
   );
 
   return (
@@ -107,10 +171,6 @@ export function useRunStatus(): RunStatusValue {
   return ctx;
 }
 
-/**
- * Convenience hook: read a single node's status. Returns null when
- * the node has no run state yet.
- */
 export function useNodeRunStatus(nodeId: string): RunNodeStatus | null {
   const { statusByNodeId } = useRunStatus();
   return statusByNodeId.get(nodeId) ?? null;

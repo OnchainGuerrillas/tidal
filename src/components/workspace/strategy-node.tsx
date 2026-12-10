@@ -14,6 +14,7 @@ import { CompactSelect } from "@/components/tidal/compact-select";
 import { SurfaceCard } from "@/components/tidal/surface-card";
 import { useWorkspaceBuilderContext } from "@/components/workspace/workspace-builder-context";
 import { useAdapterRate, formatApy } from "@/hooks/workspace/use-adapter-rate";
+import { isExecutableCanvasNode } from "@/lib/workspace/derive-executable-plan";
 import { formatWorkspaceNodeStatusLabel } from "@/lib/workspace/status";
 import { getAdapterCatalogEntry } from "@/lib/solana/adapter-catalog";
 import { useNodeRunStatus } from "@/providers/run-status-provider";
@@ -36,7 +37,8 @@ export const StrategyNode = memo(
   ({ id, data, isConnectable }: NodeProps<StrategyNodeType>) => {
     const builderContext = useWorkspaceBuilderContext();
     const isEditable = builderContext?.isEditable ?? false;
-    const showCollector = data.apyType === "earn";
+    const showCollector =
+      data.apyType === "earn" && data.apy !== "n/a";
     const primaryOutput = data.outputs.find((output) => output.kind === "primary");
     const adapterEntry = data.catalogItemId
       ? getAdapterCatalogEntry(data.catalogItemId)
@@ -46,14 +48,15 @@ export const StrategyNode = memo(
     const runStatus = useNodeRunStatus(id);
     const rateState = useAdapterRate(data.catalogItemId);
     const { workspace } = useWorkspace();
-    // When this node has any incoming edge from another node on the
-    // canvas, the runner overrides this node's `amount` widget with
-    // the upstream output. Showing the widget would be misleading —
-    // it'd display whatever the user originally typed even though
-    // the actual amount that flows is dictated upstream. Hide the
-    // amount widget specifically (other widgets like slippage,
-    // borrow amount, and asset selectors stay visible).
-    const hasUpstream = workspace.edges.some((e) => e.target === id);
+    // Only treat an incoming edge as upstream input when its source is itself
+    // an executable node (adapter / split / amount) — matching deriveExecutablePlan.
+    // Edges from WalletNode or visual-only nodes do NOT feed base units at runtime.
+    const executableNodeIds = new Set(
+      workspace.nodes.filter(isExecutableCanvasNode).map((n) => n.id),
+    );
+    const hasUpstream = workspace.edges.some(
+      (e) => e.target === id && executableNodeIds.has(e.source),
+    );
     const liveApy =
       rateState.kind === "ready" && rateState.rate
         ? formatApy(rateState.rate.apy)

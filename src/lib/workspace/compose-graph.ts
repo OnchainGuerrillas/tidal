@@ -329,19 +329,32 @@ export function buildComposeGraph(spec: GraphSpec): ComposeGraphOutput {
   const widgetsOf = (ref: string): Record<string, unknown> =>
     spec.nodes.find((n) => n.ref === ref)?.widgets ?? {};
 
-  // 5. Asset compatibility per edge (advisory — the canvas + runner are the
-  //    final gate, and some "outputs" are position tokens like kUSDC).
+  // 5. Asset compatibility & widget validation (hard errors so invalid
+  //    graphs never materialize or execute on mainnet).
   for (const e of edges) {
     const srcEntry = entryByRef.get(e.from) as AdapterCatalogEntry;
     const tgtEntry = entryByRef.get(e.to) as AdapterCatalogEntry;
     const out = resolveOutputAsset(srcEntry, widgetsOf(e.from));
     const accepted = resolveAcceptedInputs(tgtEntry, widgetsOf(e.to));
     if (!accepted.includes(out)) {
-      warnings.push(
+      errors.push(
         `edge ${e.from}->${e.to}: ${srcEntry.catalogItem.title} outputs ${out} but ${tgtEntry.catalogItem.title} accepts ${accepted.join("/")} — insert a swap or fix the wiring`,
       );
     }
   }
+
+  for (const n of spec.nodes) {
+    const widgets = n.widgets ?? {};
+    const inAsset = asString(widgets[SWAP_INPUT_KEY]);
+    const outAsset = asString(widgets[SWAP_OUTPUT_KEY]);
+    if (inAsset && outAsset && inAsset === outAsset) {
+      errors.push(
+        `node ${n.ref}: swap inputAsset and outputAsset must differ (both are ${inAsset})`,
+      );
+    }
+  }
+
+  if (errors.length > 0) return fail();
 
   // 6. Synthesize canvas + executable nodes. Layout: x by topological depth,
   //    y stacking siblings at the same depth.
@@ -432,7 +445,7 @@ export function buildComposeGraph(spec: GraphSpec): ComposeGraphOutput {
       style: EDGE_STYLE_MAIN,
       animated: true,
     });
-    executableEdges.push({ source: sourceId, target: targetId });
+    executableEdges.push({ source: sourceId, target: targetId, asset });
   }
 
   const protocols = uniqueInOrder(

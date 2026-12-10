@@ -1,147 +1,87 @@
 "use client";
 
-import { useCallback, useState } from "react";
-import { useTidalWallets } from "@/hooks/use-tidal-wallets";
-import { Play, X } from "@phosphor-icons/react";
+import { useState } from "react";
+import { Play, Stop, X } from "@phosphor-icons/react";
 
-import { useAdapterNodeRunner } from "@/hooks/workspace/use-adapter-node-runner";
-import { useRecordRun, type RunStatus } from "@/hooks/use-record-run";
-import { deriveExecutablePlan } from "@/lib/workspace/derive-executable-plan";
+import { FlightCheckSheet } from "@/components/workspace/flight-check-sheet";
 import {
-  executeGraph,
-  type GraphExecutionEvent,
-} from "@/lib/workspace/graph-exec";
+  useWorkspaceRunner,
+  type WorkspaceRunState,
+} from "@/hooks/workspace/use-workspace-runner";
 import { cn } from "@/lib/utils";
-import { useChainStateSignal } from "@/providers/chain-state-signal-provider";
-import { useRunStatus } from "@/providers/run-status-provider";
-import { useWorkspace } from "@/providers/workspace-provider";
-
-type RunState =
-  | { kind: "idle" }
-  | { kind: "errors"; errors: string[] }
-  | { kind: "running"; events: GraphExecutionEvent[] }
-  | { kind: "done"; events: GraphExecutionEvent[]; failed: boolean };
+import type { GraphExecutionEvent } from "@/lib/workspace/graph-exec";
 
 /**
- * Floating canvas-side Run controls. Distinct from the AI compose-then-
- * run path in `StrategyComposeMessage`: this one derives the executable
- * plan from the *current canvas state* (workspace.nodes/edges + each
- * adapter strategy node's widgetValues), so users running their own
- * hand-built graphs hit this button.
+ * Floating canvas-side Run controls backed by the unified live-canvas runner
+ * and the Pre-Sign Flight Check Sheet. Supports cancellation via AbortSignal.
  */
 export function CanvasRunPanel() {
-  const { workspace, resolveDbWorkspaceId, resolveGraphVersion } = useWorkspace();
-  const { wallets } = useTidalWallets();
-  const runNode = useAdapterNodeRunner();
-  const { bumpSignal } = useChainStateSignal();
-  const { applyEvent } = useRunStatus();
-  const { recordRun } = useRecordRun();
-  const [state, setState] = useState<RunState>({ kind: "idle" });
-  const hasWallet = wallets.length > 0;
+  const {
+    state,
+    planPreview,
+    hasWallet,
+    walletAddress,
+    isRunning,
+    isAnyRunActive,
+    executeLiveCanvas,
+    cancelRun,
+    dismiss,
+  } = useWorkspaceRunner();
+  const [flightCheckOpen, setFlightCheckOpen] = useState(false);
 
-  // Surface a "queued tx count" on the Run button so users know how
-  // many real transactions to expect before they click. Splits and
-  // other compute-only nodes don't count — only adapter nodes produce
-  // chain submissions. The plan derivation is cheap and idempotent so
-  // we can recompute on every render without memoization.
-  const planPreview = deriveExecutablePlan(workspace);
-  const adapterTxCount = planPreview.nodes.filter(
+  const adapterStepCount = planPreview.nodes.filter(
     (n) => n.kind === "adapter",
   ).length;
 
-  const onRun = useCallback(async () => {
-    const plan = deriveExecutablePlan(workspace);
-    if (plan.errors.length > 0) {
-      setState({ kind: "errors", errors: plan.errors });
-      return;
-    }
-    setState({ kind: "running", events: [] });
-    const events: GraphExecutionEvent[] = [];
-    let failed = false;
-    const startedAt = new Date();
-    try {
-      for await (const event of executeGraph({
-        nodes: plan.nodes,
-        edges: plan.edges,
-        runNode,
-      })) {
-        events.push(event);
-        // Mirror to the per-node status provider so canvas nodes can
-        // paint their borders by lifecycle state.
-        applyEvent(event);
-        if (
-          event.kind === "node-failed" ||
-          event.kind === "graph-failed" ||
-          event.kind === "graph-cancelled"
-        ) {
-          failed = true;
-        }
-        setState({ kind: "running", events: [...events] });
-      }
-    } finally {
-      setState({ kind: "done", events: [...events], failed });
-      // Even when failed=true, some node-succeeded events may have
-      // landed before failure (e.g., deposit succeeded, borrow failed).
-      // Bumping the signal triggers wallet/positions refetch so the
-      // UI catches up to whatever DID settle.
-      bumpSignal();
-
-      // Persist run history if this workspace is DB-backed (authed mode).
-      // No-op silently otherwise — anonymous demo runs don't get recorded.
-      const dbWorkspaceId = resolveDbWorkspaceId(workspace.id);
-      const walletAddress = wallets[0]?.address;
-      if (dbWorkspaceId && walletAddress) {
-        const summary = summarizeRun(events, failed);
-        void recordRun({
-          workspaceId: dbWorkspaceId,
-          graphVersion: resolveGraphVersion(workspace.id) ?? 0,
-          walletAddress,
-          status: summary.status,
-          txSignatures: summary.txSignatures,
-          events,
-          failureNodeId: summary.failureNodeId,
-          startedAt,
-          completedAt: new Date(),
-        });
-      }
-    }
-  }, [
-    workspace,
-    runNode,
-    bumpSignal,
-    applyEvent,
-    recordRun,
-    resolveDbWorkspaceId,
-    resolveGraphVersion,
-    wallets,
-  ]);
-
-  const isRunning = state.kind === "running";
-
   return (
     <div className="absolute right-4 top-20 z-10 flex flex-col items-end gap-2">
-      <button
-        type="button"
-        onClick={onRun}
-        disabled={isRunning || !hasWallet}
-        title={!hasWallet ? "Connect a wallet to run" : "Run graph on mainnet"}
-        className={cn(
-          "flex items-center gap-2 rounded-md border border-tidal-border bg-tidal-card px-3 py-1.5 text-[12px] font-medium text-foreground shadow-sm transition-colors",
-          "hover:bg-tidal-sidebar-active",
-          "disabled:cursor-not-allowed disabled:opacity-50",
+      <div className="flex items-center gap-1.5">
+        {isRunning && (
+          <button
+            type="button"
+            onClick={cancelRun}
+            className="flex items-center gap-1.5 rounded-md border border-red-500/40 bg-red-500/10 px-2.5 py-1.5 text-[12px] font-medium text-red-300 transition-colors hover:bg-red-500/20"
+          >
+            <Stop weight="fill" className="h-3 w-3" />
+            Cancel
+          </button>
         )}
-      >
-        <Play weight="fill" className="h-3 w-3 text-tidal-accent" />
-        {isRunning
-          ? "Running…"
-          : adapterTxCount > 0
-            ? `Run graph (${adapterTxCount.toString()} tx${adapterTxCount === 1 ? "" : "s"})`
-            : "Run graph"}
-      </button>
+        <button
+          type="button"
+          onClick={() => setFlightCheckOpen(true)}
+          disabled={isAnyRunActive || !hasWallet}
+          title={
+            !hasWallet
+              ? "Connect a wallet to run"
+              : "Review pre-sign flight check and run on mainnet"
+          }
+          className={cn(
+            "flex items-center gap-2 rounded-md border border-tidal-border bg-tidal-card px-3 py-1.5 text-[12px] font-medium text-foreground shadow-sm transition-colors",
+            "hover:bg-tidal-sidebar-active",
+            "disabled:cursor-not-allowed disabled:opacity-50",
+          )}
+        >
+          <Play weight="fill" className="h-3 w-3 text-tidal-accent" />
+          {isRunning
+            ? "Running…"
+            : adapterStepCount > 0
+              ? `Review & Run (${adapterStepCount.toString()} step${adapterStepCount === 1 ? "" : "s"})`
+              : "Review & Run"}
+        </button>
+      </div>
 
       {state.kind !== "idle" && (
-        <RunPanel state={state} onDismiss={() => setState({ kind: "idle" })} />
+        <RunPanel state={state} onDismiss={dismiss} />
       )}
+
+      <FlightCheckSheet
+        open={flightCheckOpen}
+        onOpenChange={setFlightCheckOpen}
+        plan={planPreview}
+        walletAddress={walletAddress}
+        isRunning={isAnyRunActive}
+        onConfirmExecute={() => void executeLiveCanvas()}
+      />
     </div>
   );
 }
@@ -150,7 +90,7 @@ function RunPanel({
   state,
   onDismiss,
 }: {
-  state: Exclude<RunState, { kind: "idle" }>;
+  state: Exclude<WorkspaceRunState, { kind: "idle" }>;
   onDismiss: () => void;
 }) {
   return (
@@ -241,42 +181,4 @@ function shortNodeId(id: string): string {
 function shortSig(sig: string): string {
   if (sig.length <= 16) return sig;
   return `${sig.slice(0, 8)}…${sig.slice(-6)}`;
-}
-
-/**
- * Reduce a stream of GraphExecutionEvents to a run_history-shaped summary:
- * collected tx signatures, the failing node id (if any), and the run status.
- * - "success": graph-completed terminal, no node-failed events.
- * - "partial": graph-failed / graph-cancelled terminal but at least one
- *    node-succeeded landed (e.g., deposit succeeded, borrow failed).
- * - "failed": graph-failed / graph-cancelled with no successful nodes,
- *    or graph-completed with node-failed events (defensive).
- */
-function summarizeRun(
-  events: GraphExecutionEvent[],
-  failed: boolean,
-): { status: RunStatus; txSignatures: string[]; failureNodeId: string | null } {
-  const txSignatures: string[] = [];
-  let failureNodeId: string | null = null;
-  let succeededCount = 0;
-
-  for (const event of events) {
-    if (event.kind === "node-succeeded") {
-      succeededCount += 1;
-      if (event.result.txSignature) txSignatures.push(event.result.txSignature);
-    } else if (event.kind === "node-failed" && !failureNodeId) {
-      failureNodeId = event.nodeId;
-    }
-  }
-
-  let status: RunStatus;
-  if (!failed) {
-    status = "success";
-  } else if (succeededCount > 0) {
-    status = "partial";
-  } else {
-    status = "failed";
-  }
-
-  return { status, txSignatures, failureNodeId };
 }
