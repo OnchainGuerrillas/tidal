@@ -10,6 +10,16 @@ import {
 
 import { getAdapterCatalogEntry } from "./adapter-catalog";
 import { getSolanaRpc, getSolanaWeb3Connection } from "./connection";
+import {
+  buildComputeBudgetIxs,
+  estimatePriorityFeeLamports,
+  getPriorityFeeMicroLamports,
+} from "./priority-fee";
+import {
+  estimateLstOutForSol,
+  fetchLiveLstApy,
+  loadStakePoolCached,
+} from "./stake-pool-helpers";
 import type {
   APYQuote,
   BuildTransactionParams,
@@ -40,6 +50,8 @@ const PROTOCOL: ProtocolMetadata = {
   riskTier: "shallows",
 };
 
+const BLAZE_STAKE_CU_LIMIT = 150_000;
+
 type ParsedTokenAccountInfo = {
   tokenAmount: {
     amount: string;
@@ -56,7 +68,11 @@ async function readPosition(
   const mint = address(BSOL_MINT_ADDRESS);
 
   const response = await rpc
-    .getTokenAccountsByOwner(owner, { mint }, { encoding: "jsonParsed" })
+    .getTokenAccountsByOwner(
+      owner,
+      { mint },
+      { encoding: "jsonParsed", commitment: "confirmed" },
+    )
     .send();
 
   const accounts = response.value;
@@ -73,6 +89,8 @@ async function readPosition(
     decimals = info.tokenAmount.decimals;
   }
 
+  if (totalRaw <= 0n) return null;
+
   return {
     asset: "bSOL",
     rawAmount: totalRaw,
@@ -82,11 +100,9 @@ async function readPosition(
 }
 
 async function readRate(): Promise<APYQuote> {
-  // Stub matching the Jito readRate placeholder. BlazeStake's public APY
-  // hovers ~6.5% (pure stake yield, no MEV bonus). Real number derives
-  // from the stake pool's exchange-rate delta across recent epochs.
+  const apy = await fetchLiveLstApy("bSOL", 0.065);
   return {
-    apy: 0.065,
+    apy,
     fetchedAt: Date.now(),
   };
 }
@@ -100,7 +116,6 @@ async function buildTransaction(
       `BlazeStake stake requires a positive lamport amount (got ${lamports.toString()})`,
     );
   }
-  // depositSol takes a JS number for lamports. Guard before conversion.
   if (lamports > BigInt(Number.MAX_SAFE_INTEGER)) {
     throw new Error(
       `stake amount exceeds JS number safe range: ${lamports.toString()} lamports`,
@@ -111,18 +126,23 @@ async function buildTransaction(
   const fromPubkey = new PublicKey(params.walletPublicKey);
   const stakePool = new PublicKey(BLAZE_STAKE_POOL_ADDRESS);
 
-  const { instructions, signers } = await depositSol(
-    connection,
-    stakePool,
-    fromPubkey,
-    Number(lamports),
-  );
+  const [{ instructions, signers }, pool, microLamportsPerCu] =
+    await Promise.all([
+      depositSol(connection, stakePool, fromPubkey, Number(lamports)),
+      loadStakePoolCached(connection, stakePool),
+      getPriorityFeeMicroLamports([BLAZE_STAKE_POOL_ADDRESS]),
+    ]);
+
+  const computeIxs = buildComputeBudgetIxs({
+    computeUnitLimit: BLAZE_STAKE_CU_LIMIT,
+    microLamportsPerCu,
+  });
 
   const { blockhash } = await connection.getLatestBlockhash("confirmed");
   const message = new TransactionMessage({
     payerKey: fromPubkey,
     recentBlockhash: blockhash,
-    instructions,
+    instructions: [...computeIxs, ...instructions],
   }).compileToV0Message();
   const tx = new VersionedTransaction(message);
   if (signers.length > 0) {
@@ -130,9 +150,10 @@ async function buildTransaction(
   }
 
   const transactionBase64 = Buffer.from(tx.serialize()).toString("base64");
+  const expectedLstOut = estimateLstOutForSol(pool, lamports);
 
   const warnings: string[] = [];
-  const minStakeLamports = 10_000_000n; // 0.01 SOL conservative floor
+  const minStakeLamports = 10_000_000n;
   if (lamports < minStakeLamports) {
     warnings.push(
       `staking ${lamports.toString()} lamports (< 0.01 SOL) - small-stake economics may not be worthwhile after fees`,
@@ -141,12 +162,14 @@ async function buildTransaction(
 
   return {
     transactionsBase64: [transactionBase64],
-    // Pool exchange rate >= 1.0 (bSOL appreciates vs SOL). Returning input
-    // lamports as a lower bound — actual bSOL minted is slightly less
-    // after the pool's deposit fee and the exchange-rate denominator.
-    expectedOutputAmount: lamports,
+    expectedOutputAmount: expectedLstOut,
+    outputMint: BSOL_MINT_ADDRESS,
     fees: {
       networkLamports: 5000n,
+      priorityLamports: estimatePriorityFeeLamports(
+        BLAZE_STAKE_CU_LIMIT,
+        microLamportsPerCu,
+      ),
     },
     warnings,
   };

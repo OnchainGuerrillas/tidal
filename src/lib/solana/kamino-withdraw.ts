@@ -5,7 +5,6 @@ import {
   PROGRAM_ID,
   VanillaObligation,
 } from "@kamino-finance/klend-sdk";
-import { Scope } from "@kamino-finance/scope-sdk";
 import { address } from "@solana/kit";
 import { createNoopSigner } from "@solana/signers";
 import {
@@ -16,14 +15,22 @@ import {
 } from "@solana/web3.js";
 
 import { getAdapterCatalogEntry } from "./adapter-catalog";
-import { getSolanaRpc, getSolanaWeb3Connection } from "./connection";
+import { getSolanaWeb3Connection } from "./connection";
 import {
+  KAMINO_MAIN_MARKET_ADDRESS,
   KAMINO_PROTOCOL_METADATA,
   USDC_MINT_ADDRESS,
   kitIxToWeb3Ix,
   loadKaminoMainMarket,
+  loadKaminoScopeRefreshConfig,
   type KitInstruction,
 } from "./kamino-shared";
+import {
+  buildComputeBudgetIxs,
+  estimatePriorityFeeLamports,
+  getPriorityFeeMicroLamports,
+  hasComputeBudgetPriceIx,
+} from "./priority-fee";
 import type {
   APYQuote,
   BuildTransactionParams,
@@ -38,15 +45,12 @@ const ENTRY = getAdapterCatalogEntry("kamino-usdc-withdraw")!;
 const CATALOG_ITEM = ENTRY.catalogItem;
 const WIDGETS: WidgetSchema[] = ENTRY.widgets;
 
-// Same init-ix label split we use in the borrow adapter. New users (no
-// existing obligation) would never trigger withdraw, but the SDK still
-// emits no-op init ixs in some paths; pulling them into a separate tx
-// keeps the main withdraw tx slim if the SDK ever adds bytes here.
 const INIT_IX_LABEL_PREFIXES = [
   "createUserLutIx",
   "initUserMetadata",
   "InitObligation",
 ];
+const KAMINO_WITHDRAW_CU_LIMIT = 400_000;
 
 function isInitIx(label: string): boolean {
   return INIT_IX_LABEL_PREFIXES.some((prefix) => label.startsWith(prefix));
@@ -60,28 +64,17 @@ type KaminoActionStatic = {
 async function readPosition(
   params: ReadPositionParams,
 ): Promise<PositionSnapshot | null> {
-  // The withdraw adapter is action-only — its "position" is the same
-  // underlying Kamino USDC supply that the kamino-usdc-supply adapter
-  // already surfaces. Returning null avoids double-counting in the
-  // Investments panel.
   void params;
   return null;
 }
 
 async function readRate(): Promise<APYQuote | null> {
-  // Withdraw doesn't have a yield. The supply adapter reports the live
-  // supply APY for the underlying position.
   return null;
 }
 
 async function buildTransaction(
   params: BuildTransactionParams,
 ): Promise<BuildTransactionResult> {
-  // inputAmount arrives in USDC base units (6 decimals). When this node
-  // is dropped standalone with a widget value, derive-executable-plan
-  // converts the amount widget via decimalToBaseUnits(value, 6). When
-  // it's wired downstream of a Kamino supply, the supply's
-  // expectedOutputAmount (also USDC raw units) feeds in directly.
   const amount = params.inputAmount;
   if (amount <= 0n) {
     throw new Error(
@@ -89,37 +82,26 @@ async function buildTransaction(
     );
   }
 
-  const market = await loadKaminoMainMarket();
-
-  // Scope refresh so the obligation isn't ObligationStale at withdraw
-  // time. Same construction as the borrow adapter.
-  const rpc = getSolanaRpc();
-  const scope = new Scope(
-    "mainnet-beta",
-    rpc as unknown as ConstructorParameters<typeof Scope>[1],
-  );
-  const scopeConfigurations = await scope.getAllConfigurations();
-  const scopeRefreshConfig = { scope, scopeConfigurations };
+  const [market, scopeRefreshConfig, microLamportsPerCu] = await Promise.all([
+    loadKaminoMainMarket(),
+    loadKaminoScopeRefreshConfig(),
+    getPriorityFeeMicroLamports([KAMINO_MAIN_MARKET_ADDRESS]),
+  ]);
 
   const owner = createNoopSigner(address(params.walletPublicKey));
   const obligation = new VanillaObligation(PROGRAM_ID);
 
   type WithdrawArgs = Parameters<typeof KaminoAction.buildWithdrawTxns>;
-  // useV2Ixs=true: same reasoning as deposit-and-borrow — V2 batches
-  // the farm refresh internally; V1 expects an external position-
-  // sensitive farm refresh ix that the SDK won't insert.
   const kaminoAction = await KaminoAction.buildWithdrawTxns(
     market as unknown as WithdrawArgs[0],
     amount.toString(),
     address(USDC_MINT_ADDRESS) as unknown as WithdrawArgs[2],
     owner as unknown as WithdrawArgs[3],
     obligation as unknown as WithdrawArgs[4],
-    true, // useV2Ixs
+    true,
     scopeRefreshConfig as unknown as WithdrawArgs[6],
   );
 
-  // Use the SDK's canonical assembly so inBetweenIxs (if any — withdraw
-  // is single-lending-ix, so usually empty) are interleaved correctly.
   const Static = KaminoAction as unknown as KaminoActionStatic;
   const allKitIxs = Static.actionToIxs(kaminoAction) as KitInstruction[];
   const allLabels = Static.actionToIxLabels(kaminoAction);
@@ -139,9 +121,19 @@ async function buildTransaction(
   const { blockhash } = await connection.getLatestBlockhash("confirmed");
 
   const buildVersionedTx = (
-    web3Ixs: TransactionInstruction[],
+    rawIxs: TransactionInstruction[],
     label: string,
   ): string => {
+    const web3Ixs = hasComputeBudgetPriceIx(rawIxs)
+      ? rawIxs
+      : [
+          ...buildComputeBudgetIxs({
+            computeUnitLimit: KAMINO_WITHDRAW_CU_LIMIT,
+            microLamportsPerCu,
+            includeUnitLimit: false,
+          }),
+          ...rawIxs,
+        ];
     const message = new TransactionMessage({
       payerKey: fromPubkey,
       recentBlockhash: blockhash,
@@ -149,8 +141,7 @@ async function buildTransaction(
     }).compileToV0Message();
     const tx = new VersionedTransaction(message);
     try {
-      const serialized = tx.serialize();
-      return Buffer.from(serialized).toString("base64");
+      return Buffer.from(tx.serialize()).toString("base64");
     } catch (err) {
       throw new Error(
         `kamino-withdraw ${label}: serialize failed (${web3Ixs.length} ixs) — ${err instanceof Error ? err.message : String(err)}`,
@@ -168,17 +159,15 @@ async function buildTransaction(
     buildVersionedTx(mainKitIxs.map(kitIxToWeb3Ix), "withdraw"),
   );
 
-  // Output is the requested amount in USDC raw units. Actual amount
-  // received may be slightly higher than the user's last-deposited
-  // amount once accrued interest is included — Kamino's kToken
-  // exchange rate appreciates over time. For a downstream consumer
-  // (e.g., a Jupiter swap chained after the withdraw), passing the
-  // requested amount is a safe lower bound.
   return {
     transactionsBase64,
     expectedOutputAmount: amount,
+    outputMint: USDC_MINT_ADDRESS,
     fees: {
-      networkLamports: 5000n,
+      networkLamports: BigInt(transactionsBase64.length * 5000),
+      priorityLamports:
+        estimatePriorityFeeLamports(KAMINO_WITHDRAW_CU_LIMIT, microLamportsPerCu) *
+        BigInt(transactionsBase64.length),
     },
     warnings: [
       "Withdrawing more than you have supplied (or more than the available liquidity) will fail at simulation. The Investments panel shows your current Kamino USDC balance.",

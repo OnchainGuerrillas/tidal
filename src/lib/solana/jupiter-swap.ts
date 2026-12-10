@@ -12,20 +12,15 @@ import type {
   WidgetSchema,
 } from "./types";
 
-// Ultra path: bundles Beam relayer and priority fees, but pre-validates that
-// the taker holds the input asset at build time. Used for standalone Swap
-// nodes where the wallet is expected to already hold the input asset.
-const JUPITER_ULTRA_ORDER_URL = "https://api.jup.ag/ultra/v1/order";
-
-// Lazy path: classic Swap API on the lite tier (keyless). Does NOT pre-
-// validate taker balance — used inside composed adapters like the
-// leverage loop where the swap is assembled before the upstream borrow
-// has executed and the wallet doesn't yet hold the input asset. The
-// returned tx is unsigned and we submit it through our standard route.
-// Trade-off vs Ultra: no Beam relayer, so priority fees must be set by
-// Jupiter (we pass `prioritizationFeeLamports: "auto"`).
+// Classic Jupiter Swap API on the keyless lite tier: builds standard unsigned
+// VersionedTransactions that submit cleanly via our Helius RPC confirmation
+// route, never break RFQ counter-signing, and support capped dynamic priority fees.
 const JUPITER_LITE_QUOTE_URL = "https://lite-api.jup.ag/swap/v1/quote";
 const JUPITER_LITE_SWAP_URL = "https://lite-api.jup.ag/swap/v1/swap";
+
+const MAX_SLIPPAGE_BPS = 500;
+const MIN_SLIPPAGE_BPS = 1;
+const MAX_PRIORITY_FEE_LAMPORTS = 1_000_000; // 0.001 SOL cap per swap
 
 const ENTRY = getAdapterCatalogEntry("jupiter-swap-sol-usdc")!;
 const CATALOG_ITEM = ENTRY.catalogItem;
@@ -38,18 +33,6 @@ const PROTOCOL: ProtocolMetadata = {
   tvlUsd: 2_000_000_000,
   ageMonths: 42,
   riskTier: "shallows",
-};
-
-type JupiterOrderResponse = {
-  requestId?: string;
-  transaction?: string;
-  inAmount?: string;
-  outAmount?: string;
-  otherAmountThreshold?: string;
-  slippageBps?: number;
-  swapUsdValue?: string;
-  errorCode?: string;
-  errorMessage?: string;
 };
 
 type JupiterQuoteResponse = {
@@ -74,14 +57,11 @@ type JupiterSwapResponse = {
 async function readPosition(
   params: ReadPositionParams,
 ): Promise<PositionSnapshot | null> {
-  // Swaps are stateless - there is no long-term position to read.
   void params;
   return null;
 }
 
 async function readRate(): Promise<APYQuote | null> {
-  // Swaps do not have an APY. Returning null signals "no yield semantics"
-  // to the positions route and any future rate-aware UI.
   return null;
 }
 
@@ -125,62 +105,47 @@ function resolveSwapParams(params: BuildTransactionParams): ResolvedSwap {
   }
 
   const slippageBpsWidget = params.widgets.slippageBps;
-  const slippageBps =
-    typeof slippageBpsWidget === "number" && slippageBpsWidget >= 0
-      ? Math.floor(slippageBpsWidget)
-      : 50;
+  let slippageBps = 50;
+  if (slippageBpsWidget !== undefined && slippageBpsWidget !== null) {
+    if (
+      typeof slippageBpsWidget !== "number" ||
+      !Number.isFinite(slippageBpsWidget)
+    ) {
+      throw new Error("Jupiter swap: slippageBps must be a finite number");
+    }
+    const floored = Math.floor(slippageBpsWidget);
+    if (floored < MIN_SLIPPAGE_BPS || floored > MAX_SLIPPAGE_BPS) {
+      throw new Error(
+        `Jupiter swap: slippageBps must be between ${MIN_SLIPPAGE_BPS} and ${MAX_SLIPPAGE_BPS} bps (got ${floored}).`,
+      );
+    }
+    slippageBps = floored;
+  }
 
   return { inputAsset, outputAsset, slippageBps };
 }
 
-function slippageWarnings(slippageBps: number): string[] {
-  if (slippageBps < 100) return [];
-  return [
-    `slippage tolerance is ${slippageBps.toString()} bps (${(slippageBps / 100).toFixed(2)}%) - confirm this is intended`,
-  ];
-}
-
-async function buildViaUltra(
-  params: BuildTransactionParams,
-  resolved: ResolvedSwap,
-): Promise<BuildTransactionResult> {
-  const url = new URL(JUPITER_ULTRA_ORDER_URL);
-  url.searchParams.set("inputMint", resolved.inputAsset.mint);
-  url.searchParams.set("outputMint", resolved.outputAsset.mint);
-  url.searchParams.set("amount", params.inputAmount.toString());
-  url.searchParams.set("taker", params.walletPublicKey);
-  url.searchParams.set("slippageBps", resolved.slippageBps.toString());
-
-  const response = await fetch(url.toString(), {
-    method: "GET",
-    headers: { "Content-Type": "application/json" },
-  });
-  if (!response.ok) {
-    throw new Error(
-      `Jupiter Ultra /order returned ${response.status.toString()}: ${await response.text()}`,
+function slippageWarnings(
+  slippageBps: number,
+  priceImpactPct?: string,
+): string[] {
+  const out: string[] = [];
+  if (slippageBps >= 100) {
+    out.push(
+      `slippage tolerance is ${slippageBps.toString()} bps (${(slippageBps / 100).toFixed(2)}%) - confirm this is intended`,
     );
   }
-  const order = (await response.json()) as JupiterOrderResponse;
-  if (order.errorCode || !order.transaction) {
-    throw new Error(
-      `Jupiter Ultra /order error: ${order.errorMessage ?? order.errorCode ?? "no transaction returned"}`,
-    );
+  const impact = priceImpactPct ? Number.parseFloat(priceImpactPct) : 0;
+  if (Number.isFinite(impact) && Math.abs(impact) >= 1.0) {
+    out.push(`elevated route price impact (${impact.toFixed(2)}%)`);
   }
-
-  const outAmount = order.outAmount ? BigInt(order.outAmount) : 0n;
-  return {
-    transactionsBase64: [order.transaction],
-    expectedOutputAmount: outAmount,
-    fees: {
-      networkLamports: 5000n,
-    },
-    warnings: slippageWarnings(resolved.slippageBps),
-  };
+  return out;
 }
 
 async function buildViaQuoteSwap(
   params: BuildTransactionParams,
   resolved: ResolvedSwap,
+  useConservativeMinOut = false,
 ): Promise<BuildTransactionResult> {
   const quoteUrl = new URL(JUPITER_LITE_QUOTE_URL);
   quoteUrl.searchParams.set("inputMint", resolved.inputAsset.mint);
@@ -189,38 +154,48 @@ async function buildViaQuoteSwap(
   quoteUrl.searchParams.set("slippageBps", resolved.slippageBps.toString());
   quoteUrl.searchParams.set("swapMode", "ExactIn");
 
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+  };
+  if (process.env.JUPITER_API_KEY) {
+    headers["x-api-key"] = process.env.JUPITER_API_KEY;
+  }
+
   const quoteRes = await fetch(quoteUrl.toString(), {
     method: "GET",
-    headers: { "Content-Type": "application/json" },
+    headers,
+    signal: AbortSignal.timeout(10_000),
   });
   if (!quoteRes.ok) {
     throw new Error(
-      `Jupiter /quote returned ${quoteRes.status.toString()}: ${await quoteRes.text()}`,
+      `Jupiter /quote returned HTTP ${quoteRes.status.toString()}`,
     );
   }
   const quote = (await quoteRes.json()) as JupiterQuoteResponse;
+  if (!quote.outAmount) {
+    throw new Error("Jupiter /quote returned no route output amount");
+  }
 
   const swapRes = await fetch(JUPITER_LITE_SWAP_URL, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers,
     body: JSON.stringify({
       quoteResponse: quote,
       userPublicKey: params.walletPublicKey,
-      // Wrap/unwrap SOL automatically so the user doesn't have to think about
-      // wSOL accounts when SOL is one of the legs. Matches Ultra's behavior.
       wrapAndUnwrapSol: true,
-      // Let Jupiter size the CU limit based on simulation. Avoids hardcoded
-      // limits failing on heavier multi-hop routes.
       dynamicComputeUnitLimit: true,
-      // Auto priority fee tuned to current congestion. We accept the cost on
-      // behalf of the user since the leverage-loop context cares more about
-      // landing than minimizing fee.
-      prioritizationFeeLamports: "auto",
+      prioritizationFeeLamports: {
+        priorityLevelWithMaxLamports: {
+          maxLamports: MAX_PRIORITY_FEE_LAMPORTS,
+          priorityLevel: "high",
+        },
+      },
     }),
+    signal: AbortSignal.timeout(10_000),
   });
   if (!swapRes.ok) {
     throw new Error(
-      `Jupiter /swap returned ${swapRes.status.toString()}: ${await swapRes.text()}`,
+      `Jupiter /swap returned HTTP ${swapRes.status.toString()}`,
     );
   }
   const swap = (await swapRes.json()) as JupiterSwapResponse;
@@ -228,9 +203,17 @@ async function buildViaQuoteSwap(
     throw new Error("Jupiter /swap returned no swapTransaction");
   }
 
+  // Use post-slippage minimum output (`otherAmountThreshold`) when callers
+  // chain speculatively without post-tx delta reads (e.g., leverage loop).
+  const expectedOut =
+    useConservativeMinOut && quote.otherAmountThreshold
+      ? BigInt(quote.otherAmountThreshold)
+      : BigInt(quote.outAmount);
+
   return {
     transactionsBase64: [swap.swapTransaction],
-    expectedOutputAmount: BigInt(quote.outAmount),
+    expectedOutputAmount: expectedOut,
+    outputMint: resolved.outputAsset.mint,
     fees: {
       networkLamports: 5000n,
       priorityLamports:
@@ -238,7 +221,7 @@ async function buildViaQuoteSwap(
           ? BigInt(swap.prioritizationFeeLamports)
           : undefined,
     },
-    warnings: slippageWarnings(resolved.slippageBps),
+    warnings: slippageWarnings(resolved.slippageBps, quote.priceImpactPct),
   };
 }
 
@@ -246,27 +229,22 @@ async function buildTransaction(
   params: BuildTransactionParams,
 ): Promise<BuildTransactionResult> {
   const resolved = resolveSwapParams(params);
-  return buildViaUltra(params, resolved);
+  // Use /quote + /swap so every returned VersionedTransaction submits cleanly
+  // through our Helius RPC route (avoiding Ultra /order's bypassed /execute
+  // RFQ signature failures) while our submit route parses actual balance deltas.
+  return buildViaQuoteSwap(params, resolved, false);
 }
 
 /**
- * Lazy/composition entry point used by adapters that assemble swaps
- * before the upstream tx has executed (e.g. `kamino-leverage-loop`
- * building iteration N's USDC->SOL swap before iteration N's borrow tx
- * has landed and credited the wallet with USDC). Ultra `/order`
- * pre-validates that the taker holds the input asset, which trips
- * speculative builds; `/quote` + `/swap` does not.
- *
- * Public Swap nodes keep using Ultra via `buildTransaction` to preserve
- * the Beam relayer UX. This entry point is internal to in-process
- * adapter composition; it is not exposed via the adapter registry or
- * the build-transaction API route.
+ * Speculative swap builder used by composite adapters (e.g. leverage loop)
+ * before upstream borrow txs settle. Returns conservative `otherAmountThreshold`
+ * as `expectedOutputAmount` so downstream iterations never overspend wallet SOL.
  */
 export async function buildJupiterSwapLazy(
   params: BuildTransactionParams,
 ): Promise<BuildTransactionResult> {
   const resolved = resolveSwapParams(params);
-  return buildViaQuoteSwap(params, resolved);
+  return buildViaQuoteSwap(params, resolved, true);
 }
 
 export const jupiterSolUsdcSwapAdapter: ProtocolAdapter = {

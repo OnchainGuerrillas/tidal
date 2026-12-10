@@ -6,6 +6,7 @@ import {
   useWallets,
 } from "@privy-io/react-auth/solana";
 
+import { getTidalAccessToken } from "@/hooks/get-tidal-access-token";
 import { isDesignMode } from "@/lib/app-mode";
 import type {
   NodeRunInput,
@@ -16,6 +17,7 @@ import type {
 type BuildTransactionResponse = {
   transactionsBase64?: string[];
   expectedOutputAmount?: string;
+  outputMint?: string;
   fees?: { networkLamports?: string; priorityLamports?: string };
   warnings?: string[];
   error?: string;
@@ -24,6 +26,7 @@ type BuildTransactionResponse = {
 
 type SubmitResponse = {
   signature?: string;
+  actualOutputAmount?: string;
   error?: string;
   detail?: string;
 };
@@ -46,18 +49,14 @@ function base64ToUint8Array(b64: string): Uint8Array {
   return bytes;
 }
 
-/**
- * Returns a NodeRunner bound to the user's first connected Privy Solana
- * wallet. Each invocation builds the transaction server-side (via the
- * catalogItemId -> ProtocolAdapter registry), signs client-side via
- * Privy's useSignTransaction, and submits server-side through our
- * Helius-backed /api/solana/submit-transaction route.
- *
- * The returned function is suitable for passing into executeGraph from
- * src/lib/workspace/graph-exec.ts. It is also used directly by the
- * /privy-smoke page for single-node tests - the same flow, one node
- * at a time.
- */
+async function safeJson<T>(response: Response): Promise<Partial<T>> {
+  try {
+    return (await response.json()) as Partial<T>;
+  } catch {
+    return {};
+  }
+}
+
 function useDesignModeAdapterNodeRunner(): NodeRunner {
   return useCallback(
     async ({ inputAmount }: NodeRunInput): Promise<NodeRunResult> => ({
@@ -78,9 +77,17 @@ function useLiveAdapterNodeRunner(): NodeRunner {
         throw new Error("No Solana wallet connected.");
       }
 
+      const token = await getTidalAccessToken();
+      const authHeaders: Record<string, string> = {
+        "Content-Type": "application/json",
+      };
+      if (token) {
+        authHeaders.Authorization = `Bearer ${token}`;
+      }
+
       const buildResp = await fetch("/api/solana/build-transaction", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: authHeaders,
         body: JSON.stringify({
           catalogItemId: node.catalogItemId,
           walletPublicKey: wallet.address,
@@ -88,7 +95,7 @@ function useLiveAdapterNodeRunner(): NodeRunner {
           widgets: node.widgets,
         }),
       });
-      const buildData = (await buildResp.json()) as BuildTransactionResponse;
+      const buildData = await safeJson<BuildTransactionResponse>(buildResp);
       if (!buildResp.ok) {
         throw new Error(
           buildData.detail ||
@@ -103,12 +110,9 @@ function useLiveAdapterNodeRunner(): NodeRunner {
         throw new Error("build response missing transactionsBase64");
       }
 
-      // Sign and submit each tx in order, waiting for confirmation
-      // between them. The submit route polls for `confirmed` so the
-      // next tx in the sequence sees the on-chain state created by
-      // the previous one (e.g., Kamino's init tx creates the user
-      // metadata + obligation accounts that the lending tx reads).
-      let lastSignature = "";
+      const signatures: string[] = [];
+      let settledOutputAmount: bigint | null = null;
+
       for (let i = 0; i < buildData.transactionsBase64.length; i++) {
         const txBase64 = buildData.transactionsBase64[i];
         const signed = await signTransaction({
@@ -117,37 +121,54 @@ function useLiveAdapterNodeRunner(): NodeRunner {
         });
         const signedBase64 = uint8ArrayToBase64(signed.signedTransaction);
 
+        const isLastTx = i === buildData.transactionsBase64.length - 1;
         const submitResp = await fetch("/api/solana/submit-transaction", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ transactionBase64: signedBase64 }),
+          headers: authHeaders,
+          body: JSON.stringify({
+            transactionBase64: signedBase64,
+            ...(isLastTx && buildData.outputMint
+              ? {
+                  walletPublicKey: wallet.address,
+                  outputMint: buildData.outputMint,
+                }
+              : {}),
+          }),
         });
-        const submitData = (await submitResp.json()) as SubmitResponse;
+        const submitData = await safeJson<SubmitResponse>(submitResp);
         if (!submitResp.ok || !submitData.signature) {
-          // Surface the failing tx's index so users debugging a multi-
-          // tx adapter (e.g., Kamino setup vs lending) know which leg
-          // tripped.
+          const priorNote =
+            signatures.length > 0
+              ? ` (${signatures.length} earlier tx settled)`
+              : "";
           throw new Error(
-            `tx ${i.toString()}/${buildData.transactionsBase64.length.toString()}: ${
+            `tx ${(i + 1).toString()}/${buildData.transactionsBase64.length.toString()}${priorNote}: ${
               submitData.detail ||
               submitData.error ||
               `submit HTTP ${submitResp.status.toString()}`
             }`,
           );
         }
-        lastSignature = submitData.signature;
+        signatures.push(submitData.signature);
+        if (submitData.actualOutputAmount) {
+          try {
+            settledOutputAmount = BigInt(submitData.actualOutputAmount);
+          } catch {
+            // Fall back to expectedOutputAmount if malformed.
+          }
+        }
       }
 
-      const outputAmount = buildData.expectedOutputAmount
-        ? BigInt(buildData.expectedOutputAmount)
-        : 0n;
+      const outputAmount =
+        settledOutputAmount !== null
+          ? settledOutputAmount
+          : buildData.expectedOutputAmount
+            ? BigInt(buildData.expectedOutputAmount)
+            : 0n;
 
-      // Adapters always emit a single output on the conventional "next"
-      // handle. Multi-output runners (Split, future Amount-with-fanout)
-      // are handled internally by executeGraph rather than via this
-      // adapter pipeline.
       return {
-        txSignature: lastSignature,
+        txSignature: signatures[signatures.length - 1],
+        txSignatures: signatures,
         outputs: new Map([["next", outputAmount]]),
       };
     },

@@ -5,7 +5,6 @@ import {
   PROGRAM_ID,
   VanillaObligation,
 } from "@kamino-finance/klend-sdk";
-import { Scope } from "@kamino-finance/scope-sdk";
 import { address } from "@solana/kit";
 import { createNoopSigner } from "@solana/signers";
 import {
@@ -21,13 +20,21 @@ import {
 } from "./adapter-catalog";
 import { getSolanaRpc, getSolanaWeb3Connection } from "./connection";
 import {
+  KAMINO_MAIN_MARKET_ADDRESS,
   KAMINO_PROTOCOL_METADATA,
   SOL_MINT_ADDRESS,
   USDC_MINT_ADDRESS,
   kitIxToWeb3Ix,
   loadKaminoMainMarket,
+  loadKaminoScopeRefreshConfig,
   type KitInstruction,
 } from "./kamino-shared";
+import {
+  buildComputeBudgetIxs,
+  estimatePriorityFeeLamports,
+  getPriorityFeeMicroLamports,
+  hasComputeBudgetPriceIx,
+} from "./priority-fee";
 import type {
   APYQuote,
   BuildTransactionParams,
@@ -43,6 +50,8 @@ const CATALOG_ITEM = ENTRY.catalogItem;
 const WIDGETS: WidgetSchema[] = ENTRY.widgets;
 
 const SOL_DECIMALS = 9;
+const KAMINO_REPAY_CU_LIMIT = 450_000;
+const U64_MAX_STRING = "18446744073709551615";
 
 const INIT_IX_LABEL_PREFIXES = [
   "createUserLutIx",
@@ -62,22 +71,17 @@ type KaminoActionStatic = {
 async function readPosition(
   params: ReadPositionParams,
 ): Promise<PositionSnapshot | null> {
-  // Action-only adapter — the supply-and-borrow obligation it operates
-  // on is surfaced by kamino-borrow.ts's readPosition.
   void params;
   return null;
 }
 
 async function readRate(): Promise<APYQuote | null> {
-  // No yield. Borrow APY (cost) is on the supply-and-borrow node.
   return null;
 }
 
 async function buildTransaction(
   params: BuildTransactionParams,
 ): Promise<BuildTransactionResult> {
-  // Repay amount: input USDC base units. derive-executable-plan
-  // converts the `amount` widget via decimalToBaseUnits(value, 6).
   const repayRaw = params.inputAmount;
   if (repayRaw <= 0n) {
     throw new Error(
@@ -85,11 +89,14 @@ async function buildTransaction(
     );
   }
 
-  // Collateral withdraw amount: separate widget (in SOL decimal).
   const collateralWidget = params.widgets.collateralAmount;
-  if (typeof collateralWidget !== "number" || collateralWidget <= 0) {
+  if (
+    typeof collateralWidget !== "number" ||
+    !Number.isFinite(collateralWidget) ||
+    collateralWidget <= 0
+  ) {
     throw new Error(
-      `Kamino repay+withdraw requires a positive collateralAmount widget (got ${typeof collateralWidget === "number" ? collateralWidget.toString() : "undefined"}).`,
+      `Kamino repay+withdraw requires a positive finite collateralAmount widget (got ${typeof collateralWidget === "number" ? collateralWidget.toString() : "undefined"}).`,
     );
   }
   const collateralLamports = decimalToBaseUnits(collateralWidget, SOL_DECIMALS);
@@ -99,41 +106,31 @@ async function buildTransaction(
     );
   }
 
-  const market = await loadKaminoMainMarket();
   const rpc = getSolanaRpc();
-
-  // Scope refresh same as the other Kamino adapters that touch debt
-  // positions — without it, ObligationStale on simulation.
-  const scope = new Scope(
-    "mainnet-beta",
-    rpc as unknown as ConstructorParameters<typeof Scope>[1],
-  );
-  const scopeConfigurations = await scope.getAllConfigurations();
-  const scopeRefreshConfig = { scope, scopeConfigurations };
+  const [market, scopeRefreshConfig, currentSlot, microLamportsPerCu] =
+    await Promise.all([
+      loadKaminoMainMarket(),
+      loadKaminoScopeRefreshConfig(),
+      rpc.getSlot({ commitment: "confirmed" }).send(),
+      getPriorityFeeMicroLamports([KAMINO_MAIN_MARKET_ADDRESS]),
+    ]);
 
   const owner = createNoopSigner(address(params.walletPublicKey));
   const obligation = new VanillaObligation(PROGRAM_ID);
 
-  // buildRepayTxns also needs currentSlot.
-  const currentSlot = await rpc.getSlot().send();
-
-  // Two separate SDK calls — same recipe that worked for the
-  // supply-and-borrow adapter. The combined buildRepayAndWithdrawTxns
-  // would interleave inBetweenIxs between repay and withdraw, blowing
-  // the 1232-byte single-tx ceiling. Splitting gives each its own
-  // self-contained refresh setup. Trade-off: lost cross-tx atomicity
-  // (if withdraw fails after repay succeeds, debt is paid but
-  // collateral stays locked). Acceptable for hackathon scope; a
-  // future LUT-based path can recombine.
+  // Support repayMax=true (U64_MAX) so full debt closes absorb per-slot accrued
+  // interest cleanly without leaving dust debt that blocks collateral withdrawal.
+  const repayAmountStr =
+    params.widgets.repayMax === true ? U64_MAX_STRING : repayRaw.toString();
 
   type RepayArgs = Parameters<typeof KaminoAction.buildRepayTxns>;
   const repayAction = await KaminoAction.buildRepayTxns(
     market as unknown as RepayArgs[0],
-    repayRaw.toString(),
+    repayAmountStr,
     address(USDC_MINT_ADDRESS) as unknown as RepayArgs[2],
     owner as unknown as RepayArgs[3],
     obligation as unknown as RepayArgs[4],
-    true, // useV2Ixs
+    true,
     scopeRefreshConfig as unknown as RepayArgs[6],
     currentSlot as unknown as RepayArgs[7],
   );
@@ -145,7 +142,7 @@ async function buildTransaction(
     address(SOL_MINT_ADDRESS) as unknown as WithdrawArgs[2],
     owner as unknown as WithdrawArgs[3],
     obligation as unknown as WithdrawArgs[4],
-    true, // useV2Ixs
+    true,
     scopeRefreshConfig as unknown as WithdrawArgs[6],
   );
 
@@ -155,22 +152,29 @@ async function buildTransaction(
   const withdrawIxs = Static.actionToIxs(withdrawAction) as KitInstruction[];
   const withdrawLabels = Static.actionToIxLabels(withdrawAction);
 
-  // Init ixs (idempotent) split off; should be empty for any user who
-  // already has the obligation we're repaying against. Pull from
-  // BOTH actions just to be safe.
   const initKitIxs: KitInstruction[] = [];
+  const seenInitLabels = new Set<string>();
   const repayMainIxs: KitInstruction[] = [];
   const withdrawMainIxs: KitInstruction[] = [];
+
   for (let i = 0; i < repayIxs.length; i++) {
-    if (isInitIx(repayLabels[i] ?? "")) {
-      initKitIxs.push(repayIxs[i]);
+    const label = repayLabels[i] ?? "";
+    if (isInitIx(label)) {
+      if (!seenInitLabels.has(label)) {
+        seenInitLabels.add(label);
+        initKitIxs.push(repayIxs[i]);
+      }
     } else {
       repayMainIxs.push(repayIxs[i]);
     }
   }
   for (let i = 0; i < withdrawIxs.length; i++) {
-    if (isInitIx(withdrawLabels[i] ?? "")) {
-      initKitIxs.push(withdrawIxs[i]);
+    const label = withdrawLabels[i] ?? "";
+    if (isInitIx(label)) {
+      if (!seenInitLabels.has(label)) {
+        seenInitLabels.add(label);
+        initKitIxs.push(withdrawIxs[i]);
+      }
     } else {
       withdrawMainIxs.push(withdrawIxs[i]);
     }
@@ -181,9 +185,19 @@ async function buildTransaction(
   const { blockhash } = await connection.getLatestBlockhash("confirmed");
 
   const buildVersionedTx = (
-    web3Ixs: TransactionInstruction[],
+    rawIxs: TransactionInstruction[],
     label: string,
   ): string => {
+    const web3Ixs = hasComputeBudgetPriceIx(rawIxs)
+      ? rawIxs
+      : [
+          ...buildComputeBudgetIxs({
+            computeUnitLimit: KAMINO_REPAY_CU_LIMIT,
+            microLamportsPerCu,
+            includeUnitLimit: false,
+          }),
+          ...rawIxs,
+        ];
     const message = new TransactionMessage({
       payerKey: fromPubkey,
       recentBlockhash: blockhash,
@@ -191,8 +205,7 @@ async function buildTransaction(
     }).compileToV0Message();
     const tx = new VersionedTransaction(message);
     try {
-      const serialized = tx.serialize();
-      return Buffer.from(serialized).toString("base64");
+      return Buffer.from(tx.serialize()).toString("base64");
     } catch (err) {
       throw new Error(
         `kamino-repay-withdraw ${label}: serialize failed (${web3Ixs.length} ixs) — ${err instanceof Error ? err.message : String(err)}`,
@@ -213,17 +226,18 @@ async function buildTransaction(
     buildVersionedTx(withdrawMainIxs.map(kitIxToWeb3Ix), "withdraw"),
   );
 
-  // Output amount is the SOL collateral being withdrawn (in lamports).
-  // Downstream consumers (e.g., a Jupiter swap chained after to convert
-  // back to USDC) will see this amount.
   return {
     transactionsBase64,
     expectedOutputAmount: collateralLamports,
+    outputMint: SOL_MINT_ADDRESS,
     fees: {
-      networkLamports: 5000n,
+      networkLamports: BigInt(transactionsBase64.length * 5000),
+      priorityLamports:
+        estimatePriorityFeeLamports(KAMINO_REPAY_CU_LIMIT, microLamportsPerCu) *
+        BigInt(transactionsBase64.length),
     },
     warnings: [
-      "Repay + withdraw runs as separate transactions. If withdraw fails after repay succeeds, your debt is paid but collateral remains supplied; you can run the Withdraw USDC node (or a manual Kamino withdraw of SOL) to reclaim it.",
+      "Repay + withdraw runs as separate transactions. If withdraw fails after repay succeeds, your debt is paid and your remaining SOL collateral stays visible in Investments.",
     ],
   };
 }

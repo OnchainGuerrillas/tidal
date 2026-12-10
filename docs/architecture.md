@@ -193,35 +193,43 @@ src/lib/solana/
   adapters.ts                  # registerAllAdapters()
   registry.ts                  # ProtocolAdapter registry
   types.ts                     # ProtocolAdapter contract
+  priority-fee.ts              # Helius getPriorityFeeEstimate oracle + ComputeBudget helpers
+  receipt-delta.ts             # Post-tx confirmed balance-delta parser for downstream chaining
+  stake-pool-helpers.ts        # Cached SPL stake-pool quotes, exact integer withdrawSol, live LST APYs
   jito.ts / jito-unstake.ts    # Jito stake-pool stake + unstake
   blaze.ts / blaze-unstake.ts  # BlazeStake (bSOL) stake + unstake
-  kamino.ts                    # Kamino USDC supply + withdraw
-  kamino-borrow.ts             # Kamino supply-and-borrow
-  kamino-repay-withdraw.ts     # Kamino repay + withdraw
+  kamino.ts                    # Kamino USDC supply
+  kamino-borrow.ts             # Kamino supply-and-borrow (liquidation-weighted HF)
+  kamino-repay-withdraw.ts     # Kamino repay + withdraw (with repayMax support)
   kamino-withdraw.ts           # Kamino USDC withdraw
   kamino-leverage-loop.ts      # Composite leverage loop
-  kamino-shared.ts             # Shared Kamino helpers
-  jupiter-swap.ts              # Jupiter Ultra + lazy /quote+/swap fallback
+  kamino-shared.ts             # Shared Kamino helpers + 20s TTL market/Scope caches
+
+src/lib/security/
+  validation.ts                # Pubkey, u64, strict base64 tx, RPC allowlist, Chat & position serializers
+  rate-limit.ts                # Sliding-window per-user/IP rate limiter
+  errors.ts                    # Secret-redacting error logger & JSON error helpers
+  ttl-cache.ts                 # In-memory TTL cache with in-flight promise deduplication
 
 src/lib/db/
   schema.ts                    # Drizzle table defs (users, wallets, workspaces, workspace_graphs, run_history)
   client.ts                    # server-only Neon client + db export
   migrate.ts                   # one-shot migration runner (bun run db:migrate)
-  migrations/                  # generated SQL migration files
+  migrations/                  # generated SQL migration files (0000_init, 0001_hardening_indexes)
 
 src/lib/auth/
-  privy-server.ts              # Privy JWT verification + users-row upsert (requireUser)
+  privy-server.ts              # Privy JWT verification, CSRF guard, read-first user lookup (requireUser / authenticateRequest)
 
 src/lib/ai/
-  tools/                       # AI SDK v6 tool definitions (compose-strategy, etc.)
+  tools/                       # AI SDK v6 tool definitions (compose-strategy, compose-graph)
 
 src/app/api/
-  me/route.ts                  # authed user profile + workspaces + last run (GET)
+  me/route.ts                  # authed user profile + workspaces + last run (GET, PATCH)
   workspaces/route.ts          # list (GET), create (POST)
-  workspaces/[id]/route.ts     # load with latest graph (GET), save graph version (PUT)
+  workspaces/[id]/route.ts     # load latest graph (GET), save version (PUT), rename (PATCH), delete (DELETE)
   runs/route.ts                # record a run_history row (POST)
-  chat/route.ts                # AI compose-strategy endpoint
-  solana/*                     # adapter routes (rates, positions, build/submit tx, RPC proxy, prices)
+  chat/route.ts                # authed AI compose-strategy / compose-graph endpoint
+  solana/*                     # authed adapter routes (build/submit tx, positions, allowlisted RPC proxy) + cached rates/prices
 ```
 
 Route handlers stay thin. Business logic lives in `src/lib/*`.

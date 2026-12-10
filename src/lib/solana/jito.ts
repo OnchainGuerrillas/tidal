@@ -10,6 +10,16 @@ import {
 
 import { getAdapterCatalogEntry } from "./adapter-catalog";
 import { getSolanaRpc, getSolanaWeb3Connection } from "./connection";
+import {
+  buildComputeBudgetIxs,
+  estimatePriorityFeeLamports,
+  getPriorityFeeMicroLamports,
+} from "./priority-fee";
+import {
+  estimateLstOutForSol,
+  fetchLiveLstApy,
+  loadStakePoolCached,
+} from "./stake-pool-helpers";
 import type {
   APYQuote,
   BuildTransactionParams,
@@ -40,6 +50,8 @@ const PROTOCOL: ProtocolMetadata = {
   riskTier: "shallows",
 };
 
+const JITO_STAKE_CU_LIMIT = 150_000;
+
 type ParsedTokenAccountInfo = {
   tokenAmount: {
     amount: string;
@@ -56,7 +68,11 @@ async function readPosition(
   const mint = address(JITOSOL_MINT_ADDRESS);
 
   const response = await rpc
-    .getTokenAccountsByOwner(owner, { mint }, { encoding: "jsonParsed" })
+    .getTokenAccountsByOwner(
+      owner,
+      { mint },
+      { encoding: "jsonParsed", commitment: "confirmed" },
+    )
     .send();
 
   const accounts = response.value;
@@ -75,6 +91,11 @@ async function readPosition(
     decimals = info.tokenAmount.decimals;
   }
 
+  // Filter out empty ATAs left behind after a full unstake.
+  if (totalRaw <= 0n) {
+    return null;
+  }
+
   return {
     asset: "JitoSOL",
     rawAmount: totalRaw,
@@ -84,13 +105,9 @@ async function readPosition(
 }
 
 async function readRate(): Promise<APYQuote> {
-  // Stub: ships Phase 1 only as a placeholder. Real APY is derived from
-  // the Jito stake pool account state (exchange rate delta over recent
-  // epochs) or fetched from the Jito public yield endpoint. Replace
-  // before P2 write paths land.
+  const apy = await fetchLiveLstApy("JitoSOL", 0.059);
   return {
-    apy: 0.059,
-    apyBreakdown: { base: 0.052, mev: 0.007 },
+    apy,
     fetchedAt: Date.now(),
   };
 }
@@ -104,8 +121,6 @@ async function buildTransaction(
       `JitoSOL stake requires a positive lamport amount (got ${lamports.toString()})`,
     );
   }
-  // @solana/spl-stake-pool's depositSol takes a JS number for lamports.
-  // Guard against overflow before converting.
   if (lamports > BigInt(Number.MAX_SAFE_INTEGER)) {
     throw new Error(
       `stake amount exceeds JS number safe range: ${lamports.toString()} lamports`,
@@ -116,33 +131,39 @@ async function buildTransaction(
   const fromPubkey = new PublicKey(params.walletPublicKey);
   const stakePool = new PublicKey(JITO_STAKE_POOL_ADDRESS);
 
-  const { instructions, signers } = await depositSol(
-    connection,
-    stakePool,
-    fromPubkey,
-    Number(lamports),
-  );
+  const [{ instructions, signers }, pool, microLamportsPerCu] =
+    await Promise.all([
+      depositSol(connection, stakePool, fromPubkey, Number(lamports)),
+      loadStakePoolCached(connection, stakePool),
+      getPriorityFeeMicroLamports([JITO_STAKE_POOL_ADDRESS]),
+    ]);
+
+  const computeIxs = buildComputeBudgetIxs({
+    computeUnitLimit: JITO_STAKE_CU_LIMIT,
+    microLamportsPerCu,
+  });
 
   const { blockhash } = await connection.getLatestBlockhash("confirmed");
   const message = new TransactionMessage({
     payerKey: fromPubkey,
     recentBlockhash: blockhash,
-    instructions,
+    instructions: [...computeIxs, ...instructions],
   }).compileToV0Message();
   const tx = new VersionedTransaction(message);
 
-  // The SPL stake pool depositSol helper routes funds through a fresh
-  // ephemeral SOL account. That account signs the intermediate hop but
-  // the user still signs for the fee-payer slot. We partial-sign here
-  // so the client only has to add the user's signature via Privy.
   if (signers.length > 0) {
     tx.sign(signers);
   }
 
   const transactionBase64 = Buffer.from(tx.serialize()).toString("base64");
+  const expectedLstOut = estimateLstOutForSol(pool, lamports);
+  const priorityLamports = estimatePriorityFeeLamports(
+    JITO_STAKE_CU_LIMIT,
+    microLamportsPerCu,
+  );
 
   const warnings: string[] = [];
-  const minStakeLamports = 10_000_000n; // 0.01 SOL, conservative floor
+  const minStakeLamports = 10_000_000n;
   if (lamports < minStakeLamports) {
     warnings.push(
       `staking ${lamports.toString()} lamports (< 0.01 SOL) - small-stake economics may not be worthwhile after fees`,
@@ -151,14 +172,11 @@ async function buildTransaction(
 
   return {
     transactionsBase64: [transactionBase64],
-    // Stake pool exchange rate is >= 1.0 (JitoSOL appreciates vs SOL over
-    // time). We return the input lamports as a lower bound; the actual
-    // JitoSOL minted is slightly less because of the stake pool's deposit
-    // fee and the exchange-rate denominator. Fetching the pool's exact
-    // rate for an accurate quote is a follow-up.
-    expectedOutputAmount: lamports,
+    expectedOutputAmount: expectedLstOut,
+    outputMint: JITOSOL_MINT_ADDRESS,
     fees: {
       networkLamports: 5000n,
+      priorityLamports,
     },
     warnings,
   };

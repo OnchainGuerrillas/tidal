@@ -9,6 +9,7 @@ import { address } from "@solana/kit";
 import { createNoopSigner } from "@solana/signers";
 import {
   PublicKey,
+  TransactionInstruction,
   TransactionMessage,
   VersionedTransaction,
 } from "@solana/web3.js";
@@ -16,12 +17,20 @@ import {
 import { getAdapterCatalogEntry } from "./adapter-catalog";
 import { getSolanaRpc, getSolanaWeb3Connection } from "./connection";
 import {
+  KAMINO_MAIN_MARKET_ADDRESS,
   KAMINO_PROTOCOL_METADATA,
   USDC_MINT_ADDRESS,
   kitIxToWeb3Ix,
   loadKaminoMainMarket,
+  loadKaminoScopeRefreshConfig,
   type KitInstruction,
 } from "./kamino-shared";
+import {
+  buildComputeBudgetIxs,
+  estimatePriorityFeeLamports,
+  getPriorityFeeMicroLamports,
+  hasComputeBudgetPriceIx,
+} from "./priority-fee";
 import type {
   APYQuote,
   BuildTransactionParams,
@@ -32,13 +41,27 @@ import type {
   WidgetSchema,
 } from "./types";
 
-// Re-exported for callers that imported these from kamino.ts before the
-// shared-module split (jupiter-swap.ts in particular).
 export { USDC_MINT_ADDRESS, KAMINO_MAIN_MARKET_ADDRESS } from "./kamino-shared";
 
 const ENTRY = getAdapterCatalogEntry("kamino-usdc-supply")!;
 const CATALOG_ITEM = ENTRY.catalogItem;
 const WIDGETS: WidgetSchema[] = ENTRY.widgets;
+
+const INIT_IX_LABEL_PREFIXES = [
+  "createUserLutIx",
+  "initUserMetadata",
+  "InitObligation",
+];
+const KAMINO_SUPPLY_CU_LIMIT = 400_000;
+
+function isInitIx(label: string): boolean {
+  return INIT_IX_LABEL_PREFIXES.some((prefix) => label.startsWith(prefix));
+}
+
+type KaminoActionStatic = {
+  actionToIxs: (a: KaminoAction) => unknown[];
+  actionToIxLabels: (a: KaminoAction) => string[];
+};
 
 async function readPosition(
   params: ReadPositionParams,
@@ -51,10 +74,6 @@ async function readPosition(
   );
   if (!obligation) return null;
 
-  // Find the USDC deposit position. Users may have other deposits
-  // (e.g., SOL collateral from the supply-and-borrow adapter) — those
-  // are surfaced by their respective adapters; this one only reports
-  // the USDC supply leg.
   const usdcMint = address(USDC_MINT_ADDRESS);
   const deposits = obligation.getDeposits();
   const usdcDeposit = deposits.find(
@@ -62,16 +81,17 @@ async function readPosition(
   );
   if (!usdcDeposit) return null;
 
-  // Position.amount is in raw base units (USDC has 6 decimals).
-  // marketValueRefreshed is the USD value at the last refresh.
   const rawAmount = BigInt(usdcDeposit.amount.floor().toString());
-  const usdcWhole = Number(rawAmount) / 1_000_000;
+  if (rawAmount <= 0n) return null;
+
+  const whole = rawAmount / 1_000_000n;
+  const frac = (rawAmount % 1_000_000n).toString().padStart(6, "0").slice(0, 2);
   const valueUsd = Number(usdcDeposit.marketValueRefreshed);
 
   return {
     asset: "USDC supplied (Kamino)",
     rawAmount,
-    displayAmount: `${usdcWhole.toFixed(2)} USDC`,
+    displayAmount: `${whole.toString()}.${frac} USDC`,
     valueUsd: Number.isFinite(valueUsd) ? valueUsd : undefined,
     lastUpdatedAt: Date.now(),
   };
@@ -90,7 +110,7 @@ async function readRate(): Promise<APYQuote> {
       `Kamino main market has no USDC reserve (expected mint ${USDC_MINT_ADDRESS})`,
     );
   }
-  const slot = await rpc.getSlot().send();
+  const slot = await rpc.getSlot({ commitment: "confirmed" }).send();
   const apy = Number(
     reserve.totalSupplyAPY(
       slot as unknown as Parameters<typeof reserve.totalSupplyAPY>[0],
@@ -112,7 +132,11 @@ async function buildTransaction(
     );
   }
 
-  const market = await loadKaminoMainMarket();
+  const [market, scopeRefreshConfig, microLamportsPerCu] = await Promise.all([
+    loadKaminoMainMarket(),
+    loadKaminoScopeRefreshConfig(),
+    getPriorityFeeMicroLamports([KAMINO_MAIN_MARKET_ADDRESS]),
+  ]);
 
   const owner = createNoopSigner(address(params.walletPublicKey));
   const obligation = new VanillaObligation(PROGRAM_ID);
@@ -124,38 +148,75 @@ async function buildTransaction(
     address(USDC_MINT_ADDRESS) as unknown as DepositArgs[2],
     owner as unknown as DepositArgs[3],
     obligation as unknown as DepositArgs[4],
-    false,
-    undefined,
+    true, // useV2Ixs + scope refresh (consistent with borrow/withdraw)
+    scopeRefreshConfig as unknown as DepositArgs[6],
   );
 
-  const allKitIxs = [
-    ...kaminoAction.setupIxs,
-    ...kaminoAction.lendingIxs,
-    ...kaminoAction.cleanupIxs,
-  ] as unknown as KitInstruction[];
+  const Static = KaminoAction as unknown as KaminoActionStatic;
+  const allKitIxs = Static.actionToIxs(kaminoAction) as KitInstruction[];
+  const allLabels = Static.actionToIxLabels(kaminoAction);
 
-  const web3Ixs = allKitIxs.map(kitIxToWeb3Ix);
+  const initKitIxs: KitInstruction[] = [];
+  const mainKitIxs: KitInstruction[] = [];
+  for (let i = 0; i < allKitIxs.length; i++) {
+    if (isInitIx(allLabels[i] ?? "")) {
+      initKitIxs.push(allKitIxs[i]);
+    } else {
+      mainKitIxs.push(allKitIxs[i]);
+    }
+  }
 
   const connection = getSolanaWeb3Connection();
   const fromPubkey = new PublicKey(params.walletPublicKey);
   const { blockhash } = await connection.getLatestBlockhash("confirmed");
-  const message = new TransactionMessage({
-    payerKey: fromPubkey,
-    recentBlockhash: blockhash,
-    instructions: web3Ixs,
-  }).compileToV0Message();
-  const tx = new VersionedTransaction(message);
-  const transactionBase64 = Buffer.from(tx.serialize()).toString("base64");
+
+  const buildVersionedTx = (
+    rawIxs: TransactionInstruction[],
+    label: string,
+  ): string => {
+    const web3Ixs = hasComputeBudgetPriceIx(rawIxs)
+      ? rawIxs
+      : [
+          ...buildComputeBudgetIxs({
+            computeUnitLimit: KAMINO_SUPPLY_CU_LIMIT,
+            microLamportsPerCu,
+            includeUnitLimit: false,
+          }),
+          ...rawIxs,
+        ];
+    const message = new TransactionMessage({
+      payerKey: fromPubkey,
+      recentBlockhash: blockhash,
+      instructions: web3Ixs,
+    }).compileToV0Message();
+    const tx = new VersionedTransaction(message);
+    try {
+      return Buffer.from(tx.serialize()).toString("base64");
+    } catch (err) {
+      throw new Error(
+        `kamino-supply ${label}: serialize failed (${web3Ixs.length} ixs) — ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  };
+
+  const transactionsBase64: string[] = [];
+  if (initKitIxs.length > 0) {
+    transactionsBase64.push(
+      buildVersionedTx(initKitIxs.map(kitIxToWeb3Ix), "init"),
+    );
+  }
+  transactionsBase64.push(
+    buildVersionedTx(mainKitIxs.map(kitIxToWeb3Ix), "supply"),
+  );
 
   return {
-    // Expected output is approximately 1:1 - Kamino kTokens mint at a
-    // pool exchange rate >= 1.0 that rises with accrued interest. For
-    // a first supply, amount in raw USDC units is a close lower bound.
-    // Computing the exact kToken amount is deferred.
-    transactionsBase64: [transactionBase64],
+    transactionsBase64,
     expectedOutputAmount: amount,
     fees: {
-      networkLamports: 5000n,
+      networkLamports: BigInt(transactionsBase64.length * 5000),
+      priorityLamports:
+        estimatePriorityFeeLamports(KAMINO_SUPPLY_CU_LIMIT, microLamportsPerCu) *
+        BigInt(transactionsBase64.length),
     },
     warnings: [],
   };
