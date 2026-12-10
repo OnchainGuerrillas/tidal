@@ -7,6 +7,14 @@ import {
 
 import { composeGraphTool } from "@/lib/ai/tools/compose-graph";
 import { composeStrategyTool } from "@/lib/ai/tools/compose-strategy";
+import { authenticateRequest } from "@/lib/auth/privy-server";
+import { jsonError, logServerError } from "@/lib/security/errors";
+import {
+  RATE_LIMITS,
+  checkRateLimit,
+  rateLimitResponse,
+} from "@/lib/security/rate-limit";
+import { ChatRequestSchema } from "@/lib/security/validation";
 import { formatManifestForPrompt } from "@/lib/workspace/compose-graph";
 
 export const runtime = "nodejs";
@@ -58,7 +66,7 @@ ${ADAPTER_MANIFEST}
 - Wire edges so the source node's OUTPUT asset is accepted by the target node's INPUT. Valid: jupiter-swap (out USDC) → kamino-usdc-supply (in USDC). Invalid: jito-sol-stake (out JitoSOL) → kamino-usdc-supply (in USDC) — insert a swap to bridge the assets.
 - Only the entry node (the one with no incoming edge) needs an \`amount\` widget. Downstream nodes inherit their input amount from the upstream node's output at run time — leave their amount unset.
 - Swap nodes (jupiter-swap-sol-usdc): always set \`inputAsset\` and \`outputAsset\` from the swap asset list.
-- Graphs must be acyclic (a DAG); the runner executes in dependency order. The leverage loop is a single composite node, not a literal on-canvas cycle.
+- Graphs must be acyclic (a DAG); the runner executes nodes in dependency order. The leverage loop is a single composite node, not a literal on-canvas cycle.
 - Always give a clear \`summary\`, a one-line \`rationale\`, and a \`riskTier\` (Shallows | Mid-Depth | Deep Water).
 - The tool result reports \`errors\` (fatal — you wired something invalid; read them and recompose) and \`warnings\` (advisory, e.g. asset mismatch — fix when you can).
 
@@ -77,41 +85,40 @@ ${ADAPTER_MANIFEST}
 - Always describe output as a *graph* of *nodes*, not as "I'll execute this trade." The mental model is the canvas.`;
 
 export async function POST(request: Request): Promise<Response> {
-  const apiKey = process.env.ANTHROPIC_API_KEY;
-  if (!apiKey) {
-    return Response.json(
-      {
-        error:
-          "ANTHROPIC_API_KEY is not set. Add it to .env.local (server-only, no NEXT_PUBLIC_ prefix).",
-      },
-      { status: 500 },
-    );
+  const auth = await authenticateRequest(request, "api:chat");
+  if (!auth.ok) return auth.response;
+
+  const rl = checkRateLimit(auth.user.id, RATE_LIMITS.chat);
+  if (!rl.allowed) return rateLimitResponse(rl);
+
+  if (!process.env.ANTHROPIC_API_KEY) {
+    logServerError("api:chat", "ANTHROPIC_API_KEY is not configured");
+    return jsonError(500, "AI service is not configured on the server");
   }
 
-  let body: { messages?: UIMessage[] };
+  let rawBody: unknown;
   try {
-    body = (await request.json()) as { messages?: UIMessage[] };
+    rawBody = await request.json();
   } catch {
-    return Response.json(
-      { error: "request body must be valid JSON" },
-      { status: 400 },
-    );
+    return jsonError(400, "request body must be valid JSON");
   }
 
-  const messages = body.messages;
-  if (!messages || !Array.isArray(messages)) {
-    return Response.json(
-      { error: "messages array is required" },
-      { status: 400 },
-    );
+  const parsed = ChatRequestSchema.safeParse(rawBody);
+  if (!parsed.success) {
+    return jsonError(400, "invalid chat request payload", {
+      issues: parsed.error.issues.slice(0, 5).map((i) => i.message),
+    });
   }
 
   try {
-    const modelMessages = await convertToModelMessages(messages);
+    const modelMessages = await convertToModelMessages(
+      parsed.data.messages as unknown as UIMessage[],
+    );
     const result = streamText({
       model: anthropic("claude-sonnet-4-6"),
       system: TIDAL_SYSTEM_PROMPT,
       messages: modelMessages,
+      maxOutputTokens: 2048,
       tools: {
         composeStrategy: composeStrategyTool,
         composeGraph: composeGraphTool,
@@ -119,12 +126,7 @@ export async function POST(request: Request): Promise<Response> {
     });
     return result.toUIMessageStreamResponse();
   } catch (err) {
-    return Response.json(
-      {
-        error: "chat stream failed",
-        detail: err instanceof Error ? err.message : String(err),
-      },
-      { status: 500 },
-    );
+    logServerError("api:chat", err);
+    return jsonError(500, "chat stream failed");
   }
 }

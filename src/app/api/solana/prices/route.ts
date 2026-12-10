@@ -1,26 +1,17 @@
 import { NextResponse } from "next/server";
 
-export const runtime = "nodejs";
-
-/**
- * GET /api/solana/prices?symbols=SOL,USDC,JitoSOL
- *
- * Returns a map of symbol -> { usdPrice, source, fetchedAt }. Powers
- * USD-value projections in the wallet node, the leverage-loop adapter's
- * borrow-amount estimate, and the compounded yield display when SOL
- * positions need a USD denomination.
- *
- * Source: Jupiter price API v3 (price.jup.ag/v3/price). Free, no key,
- * stable, surfaces SOL + most SPL tokens. We hit it with mint addresses
- * for accuracy — symbols are lookup-only on our side via SWAP_ASSETS.
- *
- * Failure mode: any upstream issue returns 200 with an empty / partial
- * map plus an `errors` field. Callers gracefully fall back to estimates
- * (the leverage-loop adapter's hardcoded $150) when prices are missing.
- * Better to ship a slightly-stale demo than to fail loudly.
- */
-
+import { logServerError } from "@/lib/security/errors";
+import {
+  RATE_LIMITS,
+  checkRateLimit,
+  getClientIp,
+  rateLimitResponse,
+} from "@/lib/security/rate-limit";
+import { createTtlCache } from "@/lib/security/ttl-cache";
 import { SWAP_ASSETS } from "@/lib/solana/adapter-catalog";
+
+export const runtime = "nodejs";
+export const maxDuration = 15;
 
 type PriceEntry = {
   usdPrice: number;
@@ -34,6 +25,7 @@ type PriceResponse = {
 };
 
 const JUPITER_PRICE_URL = "https://lite-api.jup.ag/price/v3";
+const MAX_SYMBOLS = 20;
 
 type JupiterPriceItem = {
   usdPrice?: number;
@@ -44,7 +36,14 @@ type JupiterPriceItem = {
 
 type JupiterPriceResponse = Record<string, JupiterPriceItem>;
 
-export async function GET(request: Request): Promise<NextResponse<PriceResponse>> {
+const jupiterPriceCache = createTtlCache<JupiterPriceResponse>(30_000, 32);
+
+export async function GET(
+  request: Request,
+): Promise<NextResponse<PriceResponse> | NextResponse> {
+  const rl = checkRateLimit(getClientIp(request), RATE_LIMITS.prices);
+  if (!rl.allowed) return rateLimitResponse(rl);
+
   const url = new URL(request.url);
   const symbolsParam = url.searchParams.get("symbols");
   if (!symbolsParam) {
@@ -57,12 +56,18 @@ export async function GET(request: Request): Promise<NextResponse<PriceResponse>
   const requestedSymbols = symbolsParam
     .split(",")
     .map((s) => s.trim())
-    .filter((s) => s.length > 0);
+    .filter((s) => s.length > 0 && s.length <= 24);
 
-  // Map symbols -> mint addresses (Jupiter price API keys by mint).
-  // Unknown symbols flow through as errors; known-but-not-priced
-  // symbols (e.g., USDC may not have a USD price returned since it's
-  // already $1) get filled with a 1.0 fallback below.
+  if (requestedSymbols.length === 0 || requestedSymbols.length > MAX_SYMBOLS) {
+    return NextResponse.json(
+      {
+        prices: {},
+        errors: [`symbols must contain between 1 and ${MAX_SYMBOLS} entries`],
+      },
+      { status: 400 },
+    );
+  }
+
   const symbolToMint = new Map<string, string>();
   const unknownSymbols: string[] = [];
   for (const symbol of requestedSymbols) {
@@ -87,38 +92,39 @@ export async function GET(request: Request): Promise<NextResponse<PriceResponse>
   const prices: Record<string, PriceEntry> = {};
 
   try {
-    const ids = Array.from(symbolToMint.values()).join(",");
-    const response = await fetch(`${JUPITER_PRICE_URL}?ids=${ids}`, {
-      method: "GET",
-      // Jupiter's lite endpoint is fast; no need for long timeouts.
-      // Caching at the edge is a future optimization.
-      headers: { "Content-Type": "application/json" },
+    const sortedMints = Array.from(symbolToMint.values()).sort();
+    const ids = sortedMints.join(",");
+    const body = await jupiterPriceCache.getOrLoad(ids, async () => {
+      const response = await fetch(
+        `${JUPITER_PRICE_URL}?ids=${encodeURIComponent(ids)}`,
+        {
+          method: "GET",
+          headers: { "Content-Type": "application/json" },
+          signal: AbortSignal.timeout(8_000),
+        },
+      );
+      if (!response.ok) {
+        throw new Error(`Jupiter price API HTTP ${response.status.toString()}`);
+      }
+      return (await response.json()) as JupiterPriceResponse;
     });
 
-    if (!response.ok) {
-      errors.push(`Jupiter price API HTTP ${response.status.toString()}`);
-    } else {
-      const body = (await response.json()) as JupiterPriceResponse;
-      const fetchedAt = Date.now();
-      for (const [symbol, mint] of symbolToMint) {
-        const entry = body[mint];
-        if (entry?.usdPrice !== undefined && Number.isFinite(entry.usdPrice)) {
-          prices[symbol] = {
-            usdPrice: entry.usdPrice,
-            source: "jupiter",
-            fetchedAt,
-          };
-        }
+    const fetchedAt = Date.now();
+    for (const [symbol, mint] of symbolToMint) {
+      const entry = body[mint];
+      if (entry?.usdPrice !== undefined && Number.isFinite(entry.usdPrice)) {
+        prices[symbol] = {
+          usdPrice: entry.usdPrice,
+          source: "jupiter",
+          fetchedAt,
+        };
       }
     }
   } catch (err) {
-    errors.push(
-      `Jupiter price fetch failed: ${err instanceof Error ? err.message : String(err)}`,
-    );
+    logServerError("api:solana:prices", err);
+    errors.push("Jupiter price fetch failed");
   }
 
-  // Stablecoin fallback: if USDC/USDT weren't returned by the upstream,
-  // they're peg-priced at $1 anyway. Saves a special case in callers.
   for (const symbol of symbolToMint.keys()) {
     if (prices[symbol]) continue;
     if (symbol === "USDC" || symbol === "USDT") {
@@ -130,5 +136,8 @@ export async function GET(request: Request): Promise<NextResponse<PriceResponse>
     }
   }
 
-  return NextResponse.json({ prices, errors });
+  return NextResponse.json(
+    { prices, errors },
+    { headers: { "Cache-Control": "public, max-age=15, stale-while-revalidate=30" } },
+  );
 }

@@ -1,6 +1,7 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { getTidalAccessToken } from "@/hooks/get-tidal-access-token";
 import { useTidalWallets } from "@/hooks/use-tidal-wallets";
 import { isDesignMode } from "@/lib/app-mode";
 import { designModePositions } from "@/mock-data/design-mode/positions";
@@ -68,13 +69,6 @@ type State =
     }
   | { kind: "error"; address: string; message: string };
 
-/**
- * Fetches the user's positions across every registered ProtocolAdapter
- * via the /api/solana/positions/all aggregation route. Single
- * round-trip; the route fans out per-adapter on the server. Exposes a
- * `refetch` callback so callers can refresh after a successful run on
- * the canvas (Tier 1 #4 Phase D wires that up).
- */
 function useDesignModeAllPositions() {
   const refetch = useCallback(async () => {}, []);
 
@@ -95,30 +89,45 @@ function useLiveAllPositions() {
   const address = wallet?.address;
   const { signal } = useChainStateSignal();
   const [state, setState] = useState<State>({ kind: "no-wallet" });
+  const requestIdRef = useRef(0);
 
   const refetch = useCallback(async () => {
+    const requestId = ++requestIdRef.current;
     if (!address) {
       setState({ kind: "no-wallet" });
       return;
     }
     setState({ kind: "loading", address });
     try {
+      const token = await getTidalAccessToken();
+      const headers: Record<string, string> = {};
+      if (token) {
+        headers.Authorization = `Bearer ${token}`;
+      }
       const response = await fetch(
         `/api/solana/positions/all?wallet=${encodeURIComponent(address)}`,
+        { headers },
       );
-      const data = (await response.json()) as AllPositionsResponse;
+      let data: Partial<AllPositionsResponse> = {};
+      try {
+        data = (await response.json()) as Partial<AllPositionsResponse>;
+      } catch {
+        // Non-JSON gateway error (e.g. 502 HTML); handled below via response.ok.
+      }
       if (!response.ok) {
         throw new Error(
           data.detail ?? data.error ?? `HTTP ${response.status.toString()}`,
         );
       }
+      if (requestIdRef.current !== requestId) return;
       setState({
         kind: "ready",
         address,
-        positions: data.positions,
-        fetchedAt: data.fetchedAt,
+        positions: data.positions ?? [],
+        fetchedAt: data.fetchedAt ?? Date.now(),
       });
     } catch (err) {
+      if (requestIdRef.current !== requestId) return;
       setState({
         kind: "error",
         address,
@@ -127,9 +136,6 @@ function useLiveAllPositions() {
     }
   }, [address]);
 
-  // Refetch on mount, whenever the wallet address changes, AND
-  // whenever the chain-state signal bumps (after a successful canvas
-  // run, AI compose run, etc. — bumpSignal in the run handlers).
   useEffect(() => {
     void refetch();
   }, [refetch, signal]);

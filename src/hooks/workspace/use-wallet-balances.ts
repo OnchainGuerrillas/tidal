@@ -1,6 +1,7 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { getTidalAccessToken } from "@/hooks/get-tidal-access-token";
 import { useTidalWallets } from "@/hooks/use-tidal-wallets";
 import { isDesignMode } from "@/lib/app-mode";
 import { designModeWalletBalances } from "@/mock-data/design-mode/wallet";
@@ -52,10 +53,20 @@ type GetTokenAccountsResult = {
   }>;
 };
 
-async function rpcCall<T>(method: string, params: unknown[]): Promise<T> {
+async function rpcCall<T>(
+  method: string,
+  params: unknown[],
+  token: string | null,
+): Promise<T> {
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+  };
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
   const response = await fetch("/api/solana/rpc", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers,
     body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
   });
   if (!response.ok) {
@@ -85,13 +96,22 @@ function formatTokenAmount(
 }
 
 async function fetchBalances(address: string): Promise<WalletBalances> {
+  const token = await getTidalAccessToken();
   const [solResult, usdcResult] = await Promise.all([
-    rpcCall<GetBalanceResult>("getBalance", [address]),
-    rpcCall<GetTokenAccountsResult>("getTokenAccountsByOwner", [
-      address,
-      { mint: USDC_MINT_ADDRESS },
-      { encoding: "jsonParsed" },
-    ]),
+    rpcCall<GetBalanceResult>(
+      "getBalance",
+      [address, { commitment: "confirmed" }],
+      token,
+    ),
+    rpcCall<GetTokenAccountsResult>(
+      "getTokenAccountsByOwner",
+      [
+        address,
+        { mint: USDC_MINT_ADDRESS },
+        { encoding: "jsonParsed", commitment: "confirmed" },
+      ],
+      token,
+    ),
   ]);
 
   const solLamports = BigInt(solResult.value);
@@ -117,16 +137,6 @@ async function fetchBalances(address: string): Promise<WalletBalances> {
   };
 }
 
-/**
- * Fetches the connected Privy wallet's SOL + USDC balances from Helius
- * via the /api/solana/rpc proxy. Refetches on mount and exposes a
- * `refetch` callback so callers can refresh after an on-chain action
- * (e.g., the canvas Run button).
- *
- * Returns `{ kind: "no-wallet" }` when Privy hasn't provisioned a wallet
- * yet — callers should fall back to mocked balances or hide the affected
- * UI until login completes.
- */
 function useDesignModeWalletBalances() {
   const refetch = useCallback(async () => {}, []);
 
@@ -142,8 +152,10 @@ function useLiveWalletBalances() {
   const address = wallet?.address;
   const { signal } = useChainStateSignal();
   const [state, setState] = useState<State>({ kind: "no-wallet" });
+  const requestIdRef = useRef(0);
 
   const refetch = useCallback(async () => {
+    const requestId = ++requestIdRef.current;
     if (!address) {
       setState({ kind: "no-wallet" });
       return;
@@ -151,8 +163,10 @@ function useLiveWalletBalances() {
     setState({ kind: "loading", address });
     try {
       const balances = await fetchBalances(address);
+      if (requestIdRef.current !== requestId) return;
       setState({ kind: "ready", balances });
     } catch (err) {
+      if (requestIdRef.current !== requestId) return;
       setState({
         kind: "error",
         address,
@@ -161,11 +175,6 @@ function useLiveWalletBalances() {
     }
   }, [address]);
 
-  // Refetch on mount, when the wallet address changes, and whenever
-  // the chain-state signal bumps (after a successful canvas run or AI
-  // compose run). The "set state in an effect" rule is suppressed
-  // because the data lives off-chain and we explicitly want to fetch
-  // when any of these inputs change.
   /* eslint-disable react-hooks/set-state-in-effect */
   useEffect(() => {
     void refetch();

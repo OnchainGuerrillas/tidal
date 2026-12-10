@@ -1,10 +1,12 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { ChatCircle, Plus } from "@phosphor-icons/react";
 import { useChat } from "@ai-sdk/react";
+import { DefaultChatTransport } from "ai";
 
 import { ChatMessage } from "@/components/tidal/chat-message";
+import { getTidalAccessToken } from "@/hooks/get-tidal-access-token";
 import { useTidalAuth } from "@/hooks/use-tidal-auth";
 import { useTidalWallets } from "@/hooks/use-tidal-wallets";
 import { PromptComposer } from "@/components/tidal/prompt-composer";
@@ -70,7 +72,20 @@ export function ChatPanel({
   const [contextWorkspaceId, setContextWorkspaceId] = useState<string | null>(
     () => workspace.id
   );
-  const { messages, sendMessage, status } = useChat();
+  const chatTransport = useMemo(
+    () =>
+      new DefaultChatTransport({
+        api: "/api/chat",
+        headers: async (): Promise<Record<string, string>> => {
+          const token = await getTidalAccessToken();
+          return token ? { Authorization: `Bearer ${token}` } : {};
+        },
+      }),
+    [],
+  );
+  const { messages, sendMessage, status } = useChat({
+    transport: chatTransport,
+  });
   const appliedToolCallIds = useRef<Set<string>>(new Set());
   // Latest-ref pattern: keep a fresh handle on workspace.nodes inside the
   // mutation-apply effect without adding it to that effect's deps array.

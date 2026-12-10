@@ -24,17 +24,49 @@ type State =
   | { kind: "ready"; rate: APYQuote | null }
   | { kind: "error"; message: string };
 
+type AsyncRateResult =
+  | { catalogItemId: string; kind: "ready"; rate: APYQuote | null }
+  | { catalogItemId: string; kind: "error"; message: string };
+
 const cache = new Map<string, { rate: APYQuote | null; fetchedAt: number }>();
+const inflight = new Map<string, Promise<APYQuote | null>>();
 const CACHE_TTL_MS = 60_000;
 
-/**
- * Fetches the current APY for a registered adapter via /api/solana/rates.
- * Results are memoized in-module for `CACHE_TTL_MS` so multiple strategy
- * nodes referencing the same adapter share a single round-trip per
- * minute. Adapters whose readRate() returns null (e.g., Jupiter swap)
- * resolve to `{ kind: "ready", rate: null }` and the caller is expected
- * to fall back to the static catalog display string.
- */
+async function fetchAdapterRate(catalogItemId: string): Promise<APYQuote | null> {
+  const cached = cache.get(catalogItemId);
+  if (cached && Date.now() - cached.fetchedAt < CACHE_TTL_MS) {
+    return cached.rate;
+  }
+
+  const existing = inflight.get(catalogItemId);
+  if (existing) return existing;
+
+  const promise = (async () => {
+    const response = await fetch(
+      `/api/solana/rates?catalogItemId=${encodeURIComponent(catalogItemId)}`,
+    );
+    let data: Partial<RateResponse> = {};
+    try {
+      data = (await response.json()) as Partial<RateResponse>;
+    } catch {
+      // Non-JSON gateway error; handled via response.ok below.
+    }
+    if (!response.ok) {
+      throw new Error(
+        data.detail ?? data.error ?? `HTTP ${response.status.toString()}`,
+      );
+    }
+    const rate = data.rate ?? null;
+    cache.set(catalogItemId, { rate, fetchedAt: Date.now() });
+    return rate;
+  })().finally(() => {
+    inflight.delete(catalogItemId);
+  });
+
+  inflight.set(catalogItemId, promise);
+  return promise;
+}
+
 function useDesignModeAdapterRate(catalogItemId: string | undefined): State {
   if (!catalogItemId) {
     return { kind: "idle" };
@@ -43,56 +75,45 @@ function useDesignModeAdapterRate(catalogItemId: string | undefined): State {
   return { kind: "ready", rate: getDesignModeAdapterRate(catalogItemId) };
 }
 
-function useLiveAdapterRate(catalogItemId: string | undefined) {
-  const [state, setState] = useState<State>({ kind: "idle" });
+function useLiveAdapterRate(catalogItemId: string | undefined): State {
+  const [result, setResult] = useState<AsyncRateResult | null>(null);
 
   useEffect(() => {
-    if (!catalogItemId) {
-      setState({ kind: "idle" });
-      return;
-    }
-
-    const cached = cache.get(catalogItemId);
-    if (cached && Date.now() - cached.fetchedAt < CACHE_TTL_MS) {
-      setState({ kind: "ready", rate: cached.rate });
-      return;
-    }
+    if (!catalogItemId) return;
 
     let cancelled = false;
-    setState({ kind: "loading" });
 
-    (async () => {
-      try {
-        const response = await fetch(
-          `/api/solana/rates?catalogItemId=${encodeURIComponent(catalogItemId)}`,
-        );
-        const data = (await response.json()) as RateResponse;
-        if (!response.ok) {
-          throw new Error(data.detail ?? data.error ?? `HTTP ${response.status.toString()}`);
-        }
-        cache.set(catalogItemId, {
-          rate: data.rate,
-          fetchedAt: Date.now(),
-        });
+    fetchAdapterRate(catalogItemId).then(
+      (rate) => {
         if (!cancelled) {
-          setState({ kind: "ready", rate: data.rate });
+          setResult({ catalogItemId, kind: "ready", rate });
         }
-      } catch (err) {
+      },
+      (err) => {
         if (!cancelled) {
-          setState({
+          setResult({
+            catalogItemId,
             kind: "error",
             message: err instanceof Error ? err.message : String(err),
           });
         }
-      }
-    })();
+      },
+    );
 
     return () => {
       cancelled = true;
     };
   }, [catalogItemId]);
 
-  return state;
+  if (!catalogItemId) {
+    return { kind: "idle" };
+  }
+  if (result && result.catalogItemId === catalogItemId) {
+    return result.kind === "ready"
+      ? { kind: "ready", rate: result.rate }
+      : { kind: "error", message: result.message };
+  }
+  return { kind: "loading" };
 }
 
 export const useAdapterRate = isDesignMode

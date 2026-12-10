@@ -98,6 +98,13 @@ export type BuildTransactionResult = {
    */
   transactionsBase64: string[];
   expectedOutputAmount: bigint;
+  /**
+   * Optional SPL mint address (or native SOL mint) for the asset credited to
+   * the user's wallet by this adapter. When present, the submit route parses
+   * the confirmed transaction's actual balance delta for this mint so
+   * downstream chained nodes receive real settled base units.
+   */
+  outputMint?: string;
   fees: {
     networkLamports: bigint;
     priorityLamports?: bigint;
