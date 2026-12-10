@@ -385,7 +385,7 @@ function WorkspaceCanvasHost({
           />
         ) : null}
 
-        {panelState.chat ? (
+        <div className={panelState.chat ? "contents" : "hidden"}>
           <ChatPanel
             variant="floating"
             activeThread={activeThread}
@@ -393,7 +393,7 @@ function WorkspaceCanvasHost({
             onSelectThread={onSelectThread}
             onClose={() => onClosePanel("chat")}
           />
-        ) : null}
+        </div>
       </div>
 
       {centerView === "workspace" ? (

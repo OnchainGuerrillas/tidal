@@ -41,7 +41,7 @@ const STEPS: Step[] = [
   {
     icon: ChatCircle,
     title: "Tell the agent what you want",
-    body: 'Open the chat panel on the left and type a plain-English goal — "stake 0.05 SOL on Jito" or "swap 0.05 SOL to USDC and lend it on Kamino."',
+    body: 'Open the chat panel on the right and type a plain-English goal — "stake 0.05 SOL on Jito" or "swap 0.05 SOL to USDC and lend it on Kamino."',
   },
   {
     icon: Graph,

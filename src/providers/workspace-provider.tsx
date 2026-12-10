@@ -46,6 +46,7 @@ type WorkspaceContextValue = {
   setActiveWorkspaceId: (workspaceId: string) => void;
   createWorkspace: (input?: CreateWorkspaceInput) => Workspace;
   closeWorkspace: (workspaceId: string) => void;
+  renameWorkspace: (workspaceId: string, name: string) => Promise<void>;
   updateWorkspaceGraph: (
     workspaceId: string,
     nodes: WorkspaceGraphNode[],
@@ -63,18 +64,7 @@ type WorkspaceContextValue = {
   ) => void;
   setActiveThreadId: (threadId: string, workspaceId?: string) => void;
   createBlankThread: (workspaceId?: string) => void;
-  /**
-   * Resolves the DB UUID for a workspace id (slug), or null if the active
-   * mode is unauthed or the workspace isn't DB-backed. Used by callers
-   * that need to address the workspace by its real DB key (e.g., recording
-   * a run).
-   */
   resolveDbWorkspaceId: (workspaceId: string) => string | null;
-  /**
-   * Latest known graph version for a workspace, or null if unknown / not
-   * loaded yet. Used when recording runs so the version field on
-   * run_history reflects the graph that was actually executed.
-   */
   resolveGraphVersion: (workspaceId: string) => number | null;
 };
 
@@ -137,14 +127,6 @@ function getWorkspaceKindLabel(kind: WorkspaceKind) {
   return kind === "example" ? "Example" : "Workspace";
 }
 
-/**
- * Synthesize a Workspace from a DB row. The DB only persists the durable
- * subset (id, slug, name, nodes, edges via workspace_graphs); everything
- * ephemeral (threads, executionState, draftState, kind, isEditable,
- * summary, suggestions) is defaulted here. The `id` on the returned
- * Workspace is the slug — that's the URL routing identifier; the real
- * DB UUID is tracked separately in the provider's slug→uuid map.
- */
 function workspaceFromDbRow(
   dbRow: MeWorkspace,
   graphNodes: WorkspaceGraphNode[] = [],
@@ -185,14 +167,14 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const router = useRouter();
   const routeWorkspaceId = getWorkspaceIdFromPathname(pathname);
 
-  // Live mode seeds no workspaces — the app is login-gated (see AppShell) and
-  // authed users load their own DB-backed workspaces. Design mode has no DB,
-  // so it seeds a single in-memory scratch workspace. This state also serves
-  // as the home for ephemeral fields (threads, run state) in authed mode,
-  // keyed by the workspace's id/slug.
   const [workspaces, setWorkspaces] = useState<Workspace[]>(() =>
     isDesignMode ? designModeSeedWorkspaces.map(cloneWorkspace) : [],
   );
+  const workspacesRef = useRef<Workspace[]>(workspaces);
+  useEffect(() => {
+    workspacesRef.current = workspaces;
+  }, [workspaces]);
+
   const [activeWorkspaceId, setActiveWorkspaceIdState] = useState<
     string | undefined
   >(() => {
@@ -203,13 +185,14 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     return routeWorkspace?.id ?? designModeSeedWorkspaces[0]?.id;
   });
 
-  // DB-mode hooks. These return idle/unauthenticated state when there's
-  // no Privy session, so they're safe to mount unconditionally.
-  const { state: dbWorkspacesState, createWorkspace: createDbWorkspace } =
-    useWorkspaces();
+  const {
+    state: dbWorkspacesState,
+    createWorkspace: createDbWorkspace,
+    deleteWorkspace: deleteDbWorkspace,
+    renameWorkspace: renameDbWorkspace,
+  } = useWorkspaces();
   const isAuthedMode = dbWorkspacesState.status === "ready";
 
-  // Map slug → DB UUID so API calls can address rows by their real key.
   const slugToDbUuidRef = useRef<Map<string, string>>(new Map());
   useEffect(() => {
     if (dbWorkspacesState.status !== "ready") return;
@@ -220,39 +203,44 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     slugToDbUuidRef.current = next;
   }, [dbWorkspacesState]);
 
-  // The active workspace in authed mode is the one whose slug matches the
-  // URL segment. In unauthed mode it's tracked by activeWorkspaceId state.
   const activeDbWorkspace =
     isAuthedMode && routeWorkspaceId
       ? dbWorkspacesState.workspaces.find((w) => w.slug === routeWorkspaceId) ??
+        dbWorkspacesState.workspaces[0] ??
         null
-      : null;
+      : isAuthedMode
+        ? dbWorkspacesState.workspaces[0] ?? null
+        : null;
   const activeDbUuid = activeDbWorkspace?.id ?? null;
 
   const { state: graphState, saveGraph } = useWorkspaceGraph(activeDbUuid);
 
-  // Versions per workspace id (slug). Used by /api/runs callers.
   const graphVersionsRef = useRef<Map<string, number>>(new Map());
   useEffect(() => {
-    if (graphState.status === "ready" && graphState.graph && activeDbWorkspace) {
+    if (
+      graphState.status === "ready" &&
+      graphState.latestVersion !== null &&
+      activeDbWorkspace &&
+      graphState.workspaceId === activeDbWorkspace.id
+    ) {
       graphVersionsRef.current.set(
         activeDbWorkspace.slug,
-        graphState.graph.version,
+        graphState.latestVersion,
       );
     }
   }, [graphState, activeDbWorkspace]);
 
-  // When the active DB workspace's graph loads, materialize it into the
-  // local workspaces state (for the unified consumer view). We only do
-  // this on graph-load — subsequent local mutations stay in local state
-  // and get pushed to the DB via saveGraph.
-  // Track which graph version we've materialized per slug, so we only write
-  // to local state when a genuinely new version loads. This is also a loop
-  // guard: even if graphState's identity is unstable, the effect bails before
-  // setState once the current version is already materialized.
+  // Materialize freshly loaded DB graph into local state once per (slug, loadedVersion).
+  // Own-save responses do not replace `graphState.graph`, so local edits are never clobbered.
   const materializedVersionRef = useRef<Map<string, number>>(new Map());
   useEffect(() => {
-    if (graphState.status !== "ready" || !activeDbWorkspace) return;
+    if (
+      graphState.status !== "ready" ||
+      !activeDbWorkspace ||
+      graphState.workspaceId !== activeDbWorkspace.id
+    ) {
+      return;
+    }
     const slug = activeDbWorkspace.slug;
     const version = graphState.graph?.version ?? -1;
     if (materializedVersionRef.current.get(slug) === version) return;
@@ -260,68 +248,79 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     const dbNodes = (graphState.graph?.nodesJson as WorkspaceGraphNode[]) ?? [];
     const dbEdges = (graphState.graph?.edgesJson as WorkspaceGraphEdge[]) ?? [];
 
-    // eslint-disable-next-line react-hooks/set-state-in-effect -- sync from external source (useWorkspaceGraph). Workspaces array must reflect freshly-loaded DB graph; this is the canonical effect-for-external-sync pattern.
     setWorkspaces((current) => {
       const existing = current.find((w) => w.id === slug);
       if (existing) {
-        // Only replace nodes/edges; preserve ephemeral fields (threads, etc.)
         return current.map((w) =>
           w.id === slug ? { ...w, nodes: dbNodes, edges: dbEdges } : w,
         );
       }
-      // First time we've seen this workspace — synthesize a full Workspace.
       const synthesized = workspaceFromDbRow(activeDbWorkspace, dbNodes, dbEdges);
       return [synthesized, ...current];
     });
   }, [graphState, activeDbWorkspace]);
 
-  // Synthesize stub entries for DB workspaces we know about but haven't
-  // loaded the graph for yet, so the tab bar can render them.
+  // Keep local workspace list synchronized with DB workspace rows (additions,
+  // renames, and deletions).
   useEffect(() => {
     if (dbWorkspacesState.status !== "ready") return;
     const rows = dbWorkspacesState.workspaces;
-    // eslint-disable-next-line react-hooks/set-state-in-effect -- sync from external source (useWorkspaces). Tab bar must render every DB workspace even before its graph is loaded; synthesize stubs from the DB list.
+    const rowBySlug = new Map(rows.map((row) => [row.slug, row]));
     setWorkspaces((current) => {
-      const existingIds = new Set(current.map((w) => w.id));
+      const retained = current
+        .filter((w) => rowBySlug.has(w.id))
+        .map((w) => {
+          const row = rowBySlug.get(w.id)!;
+          return row.name !== w.name ? { ...w, name: row.name } : w;
+        });
+      const retainedIds = new Set(retained.map((w) => w.id));
       const additions = rows
-        .filter((row) => !existingIds.has(row.slug))
+        .filter((row) => !retainedIds.has(row.slug))
         .map((row) => workspaceFromDbRow(row));
-      if (additions.length === 0) return current;
-      return [...additions, ...current];
+      if (additions.length === 0 && retained.length === current.length) {
+        const unchanged = retained.every((w, i) => w === current[i]);
+        if (unchanged) return current;
+      }
+      return [...additions, ...retained];
     });
   }, [dbWorkspacesState]);
 
-  // First-login auto-create: if user has zero workspaces, make one.
-  const autoCreateFiredRef = useRef(false);
+  // First-login or post-last-delete auto-create: if authed user has 0 workspaces, create one.
+  const creatingWorkspaceRef = useRef(false);
   useEffect(() => {
     if (
       dbWorkspacesState.status !== "ready" ||
       dbWorkspacesState.workspaces.length !== 0 ||
-      autoCreateFiredRef.current
+      creatingWorkspaceRef.current
     ) {
       return;
     }
-    autoCreateFiredRef.current = true;
+    creatingWorkspaceRef.current = true;
     void (async () => {
       try {
         const created = await createDbWorkspace({ name: "My first workspace" });
         router.replace(getWorkspaceHref(created.slug));
       } catch (err) {
         console.error("[WorkspaceProvider] auto-create failed:", err);
+      } finally {
+        creatingWorkspaceRef.current = false;
       }
     })();
   }, [dbWorkspacesState, createDbWorkspace, router]);
 
-  // Legacy / unowned URL redirect for authed users.
+  // Legacy / unowned URL redirect for authed users (skipped while a new
+  // workspace creation is in flight to prevent double-redirect bounces).
   useEffect(() => {
     if (
       !isAuthedMode ||
+      creatingWorkspaceRef.current ||
       dbWorkspacesState.status !== "ready" ||
       dbWorkspacesState.workspaces.length === 0 ||
       !routeWorkspaceId
     ) {
       return;
     }
+    if (routeWorkspaceId.startsWith("pending-")) return;
     const matched = dbWorkspacesState.workspaces.find(
       (w) => w.slug === routeWorkspaceId,
     );
@@ -331,18 +330,29 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     }
   }, [isAuthedMode, dbWorkspacesState, routeWorkspaceId, router]);
 
-  // Keep activeWorkspaceId state in sync with the URL for unauthed mode
-  // (preserves the existing behavior). Authed mode treats the URL as the
-  // source of truth via activeDbWorkspace above.
+  // Keep activeWorkspaceId in sync with the active workspace across BOTH
+  // authed and design modes so callers omitting workspaceId never hit stale state.
   useEffect(() => {
-    if (isAuthedMode) return;
-    if (!routeWorkspaceId) return;
-    const matched = workspaces.find((w) => w.id === routeWorkspaceId);
-    if (matched && matched.id !== activeWorkspaceId) {
-      // eslint-disable-next-line react-hooks/set-state-in-effect -- sync from external source (URL pathname). Keeps unauthed-mode active workspace in lockstep with router state.
-      setActiveWorkspaceIdState(matched.id);
+    const desiredId = isAuthedMode
+      ? activeDbWorkspace?.slug
+      : routeWorkspaceId
+        ? workspaces.find((w) => w.id === routeWorkspaceId)?.id
+        : workspaces[0]?.id;
+    if (desiredId && desiredId !== activeWorkspaceId) {
+      setActiveWorkspaceIdState(desiredId);
     }
-  }, [isAuthedMode, routeWorkspaceId, workspaces, activeWorkspaceId]);
+  }, [
+    isAuthedMode,
+    activeDbWorkspace?.slug,
+    routeWorkspaceId,
+    workspaces,
+    activeWorkspaceId,
+  ]);
+
+  const resolvedActiveId =
+    (isAuthedMode ? activeDbWorkspace?.slug : undefined) ??
+    activeWorkspaceId ??
+    workspaces[0]?.id;
 
   const setActiveWorkspaceId = useCallback((workspaceId: string) => {
     setActiveWorkspaceIdState(workspaceId);
@@ -350,40 +360,26 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
 
   const setActiveThreadId = useCallback(
     (threadId: string, workspaceId?: string) => {
-      const targetWorkspaceId = workspaceId ?? activeWorkspaceId;
-
-      if (!targetWorkspaceId) {
-        return;
-      }
+      const targetWorkspaceId = workspaceId ?? resolvedActiveId;
+      if (!targetWorkspaceId) return;
 
       setWorkspaces((currentWorkspaces) =>
         currentWorkspaces.map((workspace) => {
-          if (workspace.id !== targetWorkspaceId) {
-            return workspace;
-          }
-
+          if (workspace.id !== targetWorkspaceId) return workspace;
           if (!workspace.threads.some((thread) => thread.id === threadId)) {
             return workspace;
           }
-
-          return {
-            ...workspace,
-            activeThreadId: threadId,
-          };
+          return { ...workspace, activeThreadId: threadId };
         }),
       );
       setActiveWorkspaceIdState(targetWorkspaceId);
     },
-    [activeWorkspaceId],
+    [resolvedActiveId],
   );
 
   const createWorkspace = useCallback(
     (input?: CreateWorkspaceInput) => {
       if (isAuthedMode) {
-        // Optimistic: build a placeholder Workspace from the input. The DB
-        // hook will refresh and the real DB row will populate via the
-        // dbWorkspaces sync effect. Return the placeholder so callers can
-        // route to it.
         const placeholderSlug = `pending-${Date.now()}`;
         const placeholder: Workspace = {
           id: placeholderSlug,
@@ -398,14 +394,18 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
           nodes: [],
           edges: [],
         };
+        creatingWorkspaceRef.current = true;
         void (async () => {
           try {
             const created = await createDbWorkspace({
               name: input?.name ?? "New workspace",
             });
+            setActiveWorkspaceIdState(created.slug);
             router.replace(getWorkspaceHref(created.slug));
           } catch (err) {
             console.error("[WorkspaceProvider] createWorkspace failed:", err);
+          } finally {
+            creatingWorkspaceRef.current = false;
           }
         })();
         return placeholder;
@@ -422,11 +422,18 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const closeWorkspace = useCallback(
     (workspaceId: string) => {
       if (isAuthedMode) {
-        // In authed mode, "close" is a client-side hide only. The DB row
-        // is preserved; delete will land via a future DELETE endpoint.
-        setWorkspaces((currentWorkspaces) =>
-          currentWorkspaces.filter((w) => w.id !== workspaceId),
-        );
+        const dbUuid = slugToDbUuidRef.current.get(workspaceId);
+        const remaining = workspacesRef.current.filter((w) => w.id !== workspaceId);
+        setWorkspaces(remaining);
+        if (remaining.length > 0 && workspaceId === resolvedActiveId) {
+          setActiveWorkspaceIdState(remaining[0].id);
+          router.replace(getWorkspaceHref(remaining[0].id));
+        }
+        if (dbUuid) {
+          void deleteDbWorkspace(dbUuid).catch((err) => {
+            console.error("[WorkspaceProvider] deleteWorkspace failed:", err);
+          });
+        }
         return;
       }
 
@@ -448,7 +455,24 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
         return remaining;
       });
     },
-    [isAuthedMode],
+    [isAuthedMode, resolvedActiveId, router, deleteDbWorkspace],
+  );
+
+  const renameWorkspace = useCallback(
+    async (workspaceId: string, name: string) => {
+      const trimmed = name.trim();
+      if (!trimmed) return;
+      setWorkspaces((current) =>
+        current.map((w) => (w.id === workspaceId ? { ...w, name: trimmed } : w)),
+      );
+      if (isAuthedMode) {
+        const dbUuid = slugToDbUuidRef.current.get(workspaceId);
+        if (dbUuid) {
+          await renameDbWorkspace(dbUuid, trimmed);
+        }
+      }
+    },
+    [isAuthedMode, renameDbWorkspace],
   );
 
   const updateWorkspaceGraph = useCallback(
@@ -457,28 +481,31 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       nodes: WorkspaceGraphNode[],
       edges: WorkspaceGraphEdge[],
     ) => {
-      setWorkspaces((currentWorkspaces) =>
-        currentWorkspaces.map((workspace) =>
-          workspace.id === workspaceId
-            ? {
-                ...workspace,
-                nodes: nodes.map((node) => cloneNode(node)),
-                edges: edges.map((edge) => ({
-                  ...edge,
-                  style: edge.style ? { ...edge.style } : undefined,
-                  data: edge.data ? { ...edge.data } : undefined,
-                })),
-              }
-            : workspace,
-        ),
-      );
+      const clonedNodes = nodes.map((node) => cloneNode(node));
+      const clonedEdges = edges.map((edge) => ({
+        ...edge,
+        style: edge.style ? { ...edge.style } : undefined,
+        data: edge.data ? { ...edge.data } : undefined,
+      }));
 
-      // Persist to DB if this is the active authed workspace.
-      if (isAuthedMode && activeDbWorkspace && workspaceId === activeDbWorkspace.slug) {
-        saveGraph(nodes, edges);
+      setWorkspaces((currentWorkspaces) => {
+        const next = currentWorkspaces.map((workspace) =>
+          workspace.id === workspaceId
+            ? { ...workspace, nodes: clonedNodes, edges: clonedEdges }
+            : workspace,
+        );
+        workspacesRef.current = next;
+        return next;
+      });
+
+      if (isAuthedMode) {
+        const dbUuid = slugToDbUuidRef.current.get(workspaceId);
+        if (dbUuid) {
+          saveGraph(clonedNodes, clonedEdges, undefined, dbUuid);
+        }
       }
     },
-    [isAuthedMode, activeDbWorkspace, saveGraph],
+    [isAuthedMode, saveGraph],
   );
 
   const applyGraphMutations = useCallback(
@@ -486,41 +513,42 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       mutations: GraphMutation[],
       workspaceId?: string,
     ): { warnings: string[] } => {
-      const targetWorkspaceId = workspaceId ?? activeWorkspaceId;
+      const targetWorkspaceId = workspaceId ?? resolvedActiveId;
       if (!targetWorkspaceId) {
         return { warnings: ["no active workspace"] };
       }
 
-      const collectedWarnings: string[] = [];
-      let updatedNodes: WorkspaceGraphNode[] | null = null;
-      let updatedEdges: WorkspaceGraphEdge[] | null = null;
-
-      setWorkspaces((currentWorkspaces) =>
-        currentWorkspaces.map((workspace) => {
-          if (workspace.id !== targetWorkspaceId) {
-            return workspace;
-          }
-          const result = applyMutationsToWorkspace(workspace, mutations);
-          collectedWarnings.push(...result.warnings);
-          updatedNodes = result.workspace.nodes;
-          updatedEdges = result.workspace.edges;
-          return result.workspace;
-        }),
+      // Compute synchronously against workspacesRef so React 18/19 batching
+      // never skips saveGraph or drops returned warnings.
+      const currentTarget = workspacesRef.current.find(
+        (w) => w.id === targetWorkspaceId,
       );
-
-      if (
-        isAuthedMode &&
-        activeDbWorkspace &&
-        targetWorkspaceId === activeDbWorkspace.slug &&
-        updatedNodes &&
-        updatedEdges
-      ) {
-        saveGraph(updatedNodes, updatedEdges);
+      if (!currentTarget) {
+        return { warnings: [`workspace "${targetWorkspaceId}" not found`] };
       }
 
-      return { warnings: collectedWarnings };
+      const applied = applyMutationsToWorkspace(currentTarget, mutations);
+      const nextNodes = applied.workspace.nodes;
+      const nextEdges = applied.workspace.edges;
+
+      setWorkspaces((currentWorkspaces) => {
+        const next = currentWorkspaces.map((w) =>
+          w.id === targetWorkspaceId ? applied.workspace : w,
+        );
+        workspacesRef.current = next;
+        return next;
+      });
+
+      if (isAuthedMode) {
+        const dbUuid = slugToDbUuidRef.current.get(targetWorkspaceId);
+        if (dbUuid) {
+          saveGraph(nextNodes, nextEdges, undefined, dbUuid);
+        }
+      }
+
+      return { warnings: applied.warnings };
     },
-    [activeWorkspaceId, isAuthedMode, activeDbWorkspace, saveGraph],
+    [resolvedActiveId, isAuthedMode, saveGraph],
   );
 
   const updateWorkspaceMeta = useCallback(
@@ -530,7 +558,6 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
         Pick<Workspace, "executionState" | "activeSnapshot" | "draftState">
       >,
     ) => {
-      // Meta updates (run state) are ephemeral; never persisted.
       setWorkspaces((currentWorkspaces) =>
         currentWorkspaces.map((workspace) =>
           workspace.id === workspaceId ? { ...workspace, ...updates } : workspace,
@@ -542,17 +569,12 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
 
   const createBlankThread = useCallback(
     (workspaceId?: string) => {
-      const targetWorkspaceId = workspaceId ?? activeWorkspaceId;
-
-      if (!targetWorkspaceId) {
-        return;
-      }
+      const targetWorkspaceId = workspaceId ?? resolvedActiveId;
+      if (!targetWorkspaceId) return;
 
       setWorkspaces((currentWorkspaces) =>
         currentWorkspaces.map((workspace) => {
-          if (workspace.id !== targetWorkspaceId) {
-            return workspace;
-          }
+          if (workspace.id !== targetWorkspaceId) return workspace;
 
           const nextIndex = workspace.threads.length + 1;
           const nextThread: WorkspaceThread = {
@@ -582,7 +604,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
 
       setActiveWorkspaceIdState(targetWorkspaceId);
     },
-    [activeWorkspaceId],
+    [resolvedActiveId],
   );
 
   const resolveDbWorkspaceId = useCallback((workspaceId: string): string | null => {
@@ -593,13 +615,9 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     return graphVersionsRef.current.get(workspaceId) ?? null;
   }, []);
 
-  // Stable placeholder that keeps the context `workspace` non-null in live
-  // mode before login / before DB workspaces load. Never rendered — AppShell
-  // gates the whole shell behind auth + workspace-load state. Memoized so its
-  // identity stays stable and doesn't churn the context value.
   const fallbackWorkspace = useMemo(() => createBuilderWorkspace(), []);
   const workspace =
-    getWorkspaceById(workspaces, activeWorkspaceId) ?? fallbackWorkspace;
+    getWorkspaceById(workspaces, resolvedActiveId) ?? fallbackWorkspace;
   const activeThread =
     workspace.threads.find(
       (thread) => thread.id === workspace.activeThreadId,
@@ -617,6 +635,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       setActiveWorkspaceId,
       createWorkspace,
       closeWorkspace,
+      renameWorkspace,
       updateWorkspaceGraph,
       applyGraphMutations,
       updateWorkspaceMeta,
@@ -633,6 +652,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       setActiveWorkspaceId,
       createWorkspace,
       closeWorkspace,
+      renameWorkspace,
       updateWorkspaceGraph,
       applyGraphMutations,
       updateWorkspaceMeta,

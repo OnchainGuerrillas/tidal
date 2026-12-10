@@ -1,6 +1,8 @@
 import { sql } from "drizzle-orm";
 import {
   boolean,
+  check,
+  index,
   integer,
   jsonb,
   pgTable,
@@ -41,7 +43,10 @@ export const wallets = pgTable(
       .notNull()
       .defaultNow(),
   },
-  (table) => [uniqueIndex("wallets_address_chain_idx").on(table.address, table.chain)],
+  (table) => [
+    uniqueIndex("wallets_address_chain_idx").on(table.address, table.chain),
+    index("wallets_user_id_idx").on(table.userId),
+  ],
 );
 
 export const workspaces = pgTable(
@@ -61,7 +66,10 @@ export const workspaces = pgTable(
       .defaultNow(),
     lastRunAt: timestamp("last_run_at", { withTimezone: true }),
   },
-  (table) => [uniqueIndex("workspaces_user_slug_idx").on(table.userId, table.slug)],
+  (table) => [
+    uniqueIndex("workspaces_user_slug_idx").on(table.userId, table.slug),
+    index("workspaces_user_updated_idx").on(table.userId, table.updatedAt),
+  ],
 );
 
 export const workspaceGraphs = pgTable(
@@ -87,20 +95,33 @@ export const workspaceGraphs = pgTable(
   ],
 );
 
-export const runHistory = pgTable("run_history", {
-  id: uuid("id").primaryKey().default(sql`gen_random_uuid()`),
-  workspaceId: uuid("workspace_id")
-    .notNull()
-    .references(() => workspaces.id, { onDelete: "cascade" }),
-  graphVersion: integer("graph_version").notNull(),
-  walletAddress: text("wallet_address").notNull(),
-  status: text("status", { enum: ["success", "partial", "failed"] }).notNull(),
-  txSignatures: jsonb("tx_signatures").$type<string[]>().notNull().default([]),
-  eventsJson: jsonb("events_json").$type<unknown[]>().notNull().default([]),
-  failureNodeId: text("failure_node_id"),
-  startedAt: timestamp("started_at", { withTimezone: true }).notNull(),
-  completedAt: timestamp("completed_at", { withTimezone: true }),
-});
+export const runHistory = pgTable(
+  "run_history",
+  {
+    id: uuid("id").primaryKey().default(sql`gen_random_uuid()`),
+    workspaceId: uuid("workspace_id")
+      .notNull()
+      .references(() => workspaces.id, { onDelete: "cascade" }),
+    graphVersion: integer("graph_version").notNull(),
+    walletAddress: text("wallet_address").notNull(),
+    status: text("status", { enum: ["success", "partial", "failed"] }).notNull(),
+    txSignatures: jsonb("tx_signatures").$type<string[]>().notNull().default([]),
+    eventsJson: jsonb("events_json").$type<unknown[]>().notNull().default([]),
+    failureNodeId: text("failure_node_id"),
+    startedAt: timestamp("started_at", { withTimezone: true }).notNull(),
+    completedAt: timestamp("completed_at", { withTimezone: true }),
+  },
+  (table) => [
+    index("run_history_workspace_started_idx").on(
+      table.workspaceId,
+      table.startedAt,
+    ),
+    check(
+      "run_history_status_check",
+      sql`${table.status} IN ('success', 'partial', 'failed')`,
+    ),
+  ],
+);
 
 export type User = typeof users.$inferSelect;
 export type NewUser = typeof users.$inferInsert;

@@ -24,6 +24,7 @@ import {
   NodePickerGroupState,
   NodePickerItemState,
 } from "@/components/workspace/node-picker";
+import { isDesignMode } from "@/lib/app-mode";
 import {
   applySourceAssetToNode,
   buildActiveHoldingsLabel,
@@ -118,6 +119,12 @@ export function useCanvasState({
   const [nodes, setNodes] = useState<WorkspaceGraphNode[]>(() => {
     const initialNodes = workspace.nodes.map((node) => cloneGraphNode(node));
 
+    // In live DB-backed mode, Postgres positions are authoritative — only read
+    // localStorage overrides in design mode so stale cache never shifts saved graphs.
+    if (!isDesignMode) {
+      return initialNodes;
+    }
+
     try {
       const saved = localStorage.getItem(workspaceStorageKey);
       if (!saved) {
@@ -135,6 +142,14 @@ export function useCanvasState({
   const [edges, setEdges] = useState<WorkspaceGraphEdge[]>(() =>
     workspace.edges.map((edge) => cloneGraphEdge(edge))
   );
+  const nodesRef = useRef(nodes);
+  const edgesRef = useRef(edges);
+  useEffect(() => {
+    nodesRef.current = nodes;
+  }, [nodes]);
+  useEffect(() => {
+    edgesRef.current = edges;
+  }, [edges]);
 
   // Sync externally-added nodes/edges (e.g., the chat panel calling
   // applyGraphMutations after the AI composes a strategy) into local
@@ -271,52 +286,90 @@ export function useCanvasState({
 
   const onNodeDragStop = useCallback(
     (_event: unknown, node: WorkspaceGraphNode) => {
-      const nextNodes = nodes.map((currentNode) =>
+      const nextNodes = nodesRef.current.map((currentNode) =>
         currentNode.id === node.id ? { ...currentNode, position: node.position } : currentNode
       );
 
-      const positions: Record<string, { x: number; y: number }> = {};
-      for (const currentNode of nextNodes) {
-        positions[currentNode.id] = currentNode.position;
+      if (isDesignMode) {
+        const positions: Record<string, { x: number; y: number }> = {};
+        for (const currentNode of nextNodes) {
+          positions[currentNode.id] = currentNode.position;
+        }
+        try {
+          localStorage.setItem(workspaceStorageKey, JSON.stringify(positions));
+        } catch {
+          // Ignore storage quota errors.
+        }
       }
-
-      localStorage.setItem(workspaceStorageKey, JSON.stringify(positions));
+      nodesRef.current = nextNodes;
       setNodes(nextNodes);
-      persistGraph(nextNodes, edges);
+      persistGraph(nextNodes, edgesRef.current);
     },
-    [edges, nodes, persistGraph, workspaceStorageKey]
+    [persistGraph, workspaceStorageKey]
   );
 
   const onNodesChange = useCallback(
     (changes: NodeChange<WorkspaceGraphNode>[]) => {
-      const nextNodes = applyNodeChanges(changes, nodes);
+      const nextNodes = applyNodeChanges(changes, nodesRef.current);
+      nodesRef.current = nextNodes;
       setNodes(nextNodes);
-      persistGraph(nextNodes, edges);
+
+      // Only persist structural mutations to Postgres. Mount-time `dimensions`
+      // measurements, selection clicks, and intermediate `position` drag frames
+      // must NOT create new workspace_graphs versions (`onNodeDragStop` persists
+      // final coordinates once dragging completes).
+      const removedIds = changes
+        .filter((change) => change.type === "remove")
+        .map((change) => change.id);
+      if (removedIds.length > 0) {
+        const removedSet = new Set(removedIds);
+        const nextEdges = edgesRef.current.filter(
+          (edge) => !removedSet.has(edge.source) && !removedSet.has(edge.target)
+        );
+        edgesRef.current = nextEdges;
+        persistSemanticGraph(nextNodes, nextEdges, removedIds);
+        return;
+      }
+
+      const hasStructuralChange = changes.some(
+        (change) => change.type === "add" || change.type === "replace"
+      );
+      if (hasStructuralChange) {
+        persistGraph(nextNodes, edgesRef.current);
+      }
     },
-    [edges, nodes, persistGraph]
+    [persistGraph, persistSemanticGraph]
   );
 
   const onEdgesChange = useCallback(
     (changes: EdgeChange<WorkspaceGraphEdge>[]) => {
-      const nextEdges = applyEdgeChanges(changes, edges);
+      const prevEdges = edgesRef.current;
+      const nextEdges = applyEdgeChanges(changes, prevEdges);
+      edgesRef.current = nextEdges;
+
       const changedNodeIds = changes.flatMap((change) => {
         if (change.type !== "remove") {
           return [];
         }
 
-        const removedEdge = edges.find((edge) => edge.id === change.id);
+        const removedEdge = prevEdges.find((edge) => edge.id === change.id);
         return removedEdge ? [removedEdge.source, removedEdge.target] : [];
       });
 
       if (changedNodeIds.length > 0) {
-        persistSemanticGraph(nodes, nextEdges, changedNodeIds);
+        persistSemanticGraph(nodesRef.current, nextEdges, changedNodeIds);
         return;
       }
 
       setEdges(nextEdges);
-      persistGraph(nodes, nextEdges);
+      const hasStructuralChange = changes.some(
+        (change) => change.type === "add" || change.type === "replace"
+      );
+      if (hasStructuralChange) {
+        persistGraph(nodesRef.current, nextEdges);
+      }
     },
-    [edges, nodes, persistGraph, persistSemanticGraph]
+    [persistGraph, persistSemanticGraph]
   );
 
   const updateNodeData = useCallback(
