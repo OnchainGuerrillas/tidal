@@ -5,6 +5,7 @@ import Image from "next/image";
 import Link from "next/link";
 import { ProfileSheet } from "@/components/tidal/profile-sheet";
 import { WhatsLiveDialog } from "@/components/tidal/whats-live-dialog";
+import { WorkflowShareDialog } from "@/components/workspace/workflow-share-dialog";
 import { WorkspaceDropdown } from "@/components/workspace/workspace-dropdown";
 import { useTidalAuth } from "@/hooks/use-tidal-auth";
 import { useTidalWallets } from "@/hooks/use-tidal-wallets";
@@ -93,6 +94,7 @@ export function WorkspaceHeaderOverlay({
         </div>
 
         <div className="pointer-events-auto flex items-center gap-2">
+          <WorkflowShareDialog />
           <WhatsLiveDialog compact />
           <span className="tidal-workspace-header-chip">30/250 Credits</span>
           <button

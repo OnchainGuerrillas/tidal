@@ -27,6 +27,7 @@ import {
   WorkspaceHeaderOverlay,
   type WorkspaceCenterView,
 } from "@/components/workspace/workspace-header-overlay";
+import { WorkflowUrlImportBanner } from "@/components/workspace/workflow-url-import-banner";
 import { WorkspaceFabBar } from "@/components/workspace/workspace-fab-bar";
 import {
   NodePicker,
@@ -188,6 +189,7 @@ export function WorkspaceScreen({ workspaceId }: { workspaceId?: string }) {
   const {
     workspaces,
     workspace,
+    externalGraphRevision,
     activeThread,
     setActiveThreadId,
     updateWorkspaceGraph,
@@ -236,6 +238,7 @@ export function WorkspaceScreen({ workspaceId }: { workspaceId?: string }) {
     <WorkspaceCanvasHost
       key={renderedWorkspace.id}
       workspace={renderedWorkspace}
+      externalGraphRevision={externalGraphRevision}
       activeThread={renderedActiveThread}
       updateWorkspaceGraph={updateWorkspaceGraph}
       updateWorkspaceMeta={updateWorkspaceMeta}
@@ -251,6 +254,7 @@ export function WorkspaceScreen({ workspaceId }: { workspaceId?: string }) {
 
 function WorkspaceCanvasHost({
   workspace,
+  externalGraphRevision,
   activeThread,
   updateWorkspaceGraph,
   updateWorkspaceMeta,
@@ -260,6 +264,7 @@ function WorkspaceCanvasHost({
   onSelectThread,
 }: {
   workspace: Workspace;
+  externalGraphRevision: number;
   activeThread: Workspace["threads"][number];
   updateWorkspaceGraph: (
     workspaceId: string,
@@ -304,6 +309,7 @@ function WorkspaceCanvasHost({
     updateNodeData,
   } = useCanvasState({
     workspace,
+    externalGraphRevision,
     updateWorkspaceGraph,
     updateWorkspaceMeta,
   });
@@ -375,6 +381,7 @@ function WorkspaceCanvasHost({
         centerView={centerView}
         onCenterViewChange={setCenterView}
       />
+      <WorkflowUrlImportBanner />
 
       <div className="pointer-events-none absolute inset-0 z-20">
         {panelState.nodes ? (

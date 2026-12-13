@@ -198,6 +198,12 @@ src/lib/solana/
   stake-pool-helpers.ts        # Cached SPL stake-pool quotes, exact integer withdrawSol, live LST APYs
   jito.ts / jito-unstake.ts    # Jito stake-pool stake + unstake
   blaze.ts / blaze-unstake.ts  # BlazeStake (bSOL) stake + unstake
+  sanctum-inf.ts               # Sanctum Infinity (SOL -> INF) stake + live INF APY
+  sanctum-lst-rotate.ts        # Sanctum unified LST router (JitoSOL/bSOL/mSOL/INF rotation)
+  jupiter-lend.ts              # Jupiter Lend Earn USDC supply (jlUSDC) + live APY/positions
+  jupiter-lend-withdraw.ts     # Jupiter Lend Earn USDC withdraw
+  jupiter-lend-shared.ts       # Shared Jupiter Lend Earn REST client + 30s TTL vault cache
+  jupiter-swap.ts              # Jupiter Swap (/quote + /swap) with capped priority fees
   kamino.ts                    # Kamino USDC supply
   kamino-borrow.ts             # Kamino supply-and-borrow (liquidation-weighted HF)
   kamino-repay-withdraw.ts     # Kamino repay + withdraw (with repayMax support)
@@ -221,14 +227,20 @@ src/lib/auth/
   privy-server.ts              # Privy JWT verification, CSRF guard, read-first user lookup (requireUser / authenticateRequest)
 
 src/lib/ai/
-  tools/                       # AI SDK v6 tool definitions (compose-strategy, compose-graph)
+  gemini.ts                    # Gemini 4 provider (gemini-4-hydrogen default fast / gemini-4-neon deep)
+  tools/                       # AI SDK v6 tools (scanLiveYields, getWalletAndPositions, inspectCanvas, composeGraph, editCanvasGraph, composeStrategy)
+
+src/lib/workspace/
+  compose-graph.ts             # Synthesized typed-graph builder (adapters + Split/Amount compute nodes + non-split fan-out guard)
+  workflow-schema.ts           # Zod-validated tidal.workflow.v1 JSON & base64url share-link serializer/hydrator
+  risk-tier.ts                 # PreferenceProfile -> RiskTier filter helpers
 
 src/app/api/
   me/route.ts                  # authed user profile + workspaces + last run (GET, PATCH)
   workspaces/route.ts          # list (GET), create (POST)
   workspaces/[id]/route.ts     # load latest graph (GET), save version (PUT), rename (PATCH), delete (DELETE)
   runs/route.ts                # record a run_history row (POST)
-  chat/route.ts                # authed AI compose-strategy / compose-graph endpoint
+  chat/route.ts                # authed Gemini 4 multi-step strategist endpoint (live context + compose + in-place edit)
   solana/*                     # authed adapter routes (build/submit tx, positions, allowlisted RPC proxy) + cached rates/prices
 ```
 

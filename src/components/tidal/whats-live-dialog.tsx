@@ -80,24 +80,22 @@ export function WhatsLiveDialog({ compact = false }: { compact?: boolean }) {
             title="Live on mainnet"
             tone="live"
             items={[
-              "Liquid staking — Jito (SOL → JitoSOL) and BlazeStake (SOL → bSOL), stake + unstake",
-              "Lending — Kamino USDC supply, withdraw, borrow, repay+withdraw",
-              "Swaps — Jupiter Ultra (any pair across SOL / USDC / USDT / JitoSOL / mSOL / bSOL)",
-              "Leverage — Kamino + Jupiter recursive supply-and-borrow loop (composite node)",
-              "Investments panel — live Kamino obligations + Jito balances, auto-refresh after runs",
-              "AI chat — compose strategy from plain language for the four canonical intents",
+              "Liquid staking — Jito (JitoSOL), BlazeStake (bSOL), Sanctum Infinity (INF), and direct LST-to-LST rotation",
+              "Lending & rate-shopping — Kamino (supply, withdraw, borrow, repay, leverage loop) and Jupiter Lend Earn (USDC supply + withdraw)",
+              "Swaps — Jupiter Swap across SOL / USDC / USDT / JitoSOL / mSOL / bSOL / INF with capped dynamic priority fees",
+              "AI strategist (Gemini 4 Hydrogen & Neon) — scans live yields, wallet balances, and canvas state to synthesize Split/Amount graphs or edit your canvas in place",
+              "Pre-Sign Flight Check — review every step, input/output asset, and fee estimate before signing on mainnet",
+              "Shareable workflows & live starter templates — export/import tidal.workflow.v1 JSON, share links, and 1-click forkable strategies",
             ]}
           />
           <CapabilitySection
-            title="Coming soon"
+            title="Coming next"
             tone="soon"
             items={[
-              "Template forking — currently placeholder cards in the Templates panel",
-              "Intelligent multi-node composition — agent today picks from 4 intents; real synthesis is in progress",
-              "Autonomous execution with batch preview + single approval",
-              "Multichain — Base / EVM scaffolding",
-              "Portfolio management surface — deployment / rebalance / unwind aggregations",
-              "Onboarding walkthrough and tutorials",
+              "Atomic single-tx Kamino flash-loan leverage loops and collateral swaps",
+              "Living Yield Autopilot — visual Trigger & Guardrail nodes with Tide Brief alerts and Telegram notifications",
+              "Policy-bounded autonomous execution via Privy delegated signers",
+              "Perps & delta-neutral staking yield (Jupiter Perps)",
             ]}
           />
           <p className="rounded-md border border-tidal-border bg-background/30 px-3 py-2 text-[11px] text-tidal-muted">
