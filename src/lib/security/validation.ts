@@ -220,6 +220,44 @@ const ChatMessageSchema = z
   })
   .passthrough();
 
+const CanvasContextNodeSchema = z.object({
+  id: z.string().min(1).max(128),
+  type: z.string().min(1).max(32),
+  title: z.string().max(120).optional(),
+  catalogItemId: z.string().max(64).optional(),
+  protocol: z.string().max(64).optional(),
+  inputAsset: z.string().max(32).optional(),
+  outputAsset: z.string().max(32).optional(),
+  widgetValues: z.record(z.string(), z.unknown()).optional(),
+  splitA: z.number().optional(),
+  splitB: z.number().optional(),
+  amountMode: z.string().max(16).optional(),
+  value: z.number().optional(),
+});
+
+const CanvasContextEdgeSchema = z.object({
+  id: z.string().min(1).max(160),
+  source: z.string().min(1).max(128),
+  sourceHandle: z.string().max(32).nullable().optional(),
+  target: z.string().min(1).max(128),
+  asset: z.string().max(32).optional(),
+});
+
+export const ChatContextSchema = z.object({
+  modelMode: z.enum(["fast", "deep"]).optional(),
+  walletPublicKey: solanaPublicKeySchema.optional(),
+  riskTier: z.enum(["shallows", "mid-depth", "deep-water", "all"]).optional(),
+  workspace: z
+    .object({
+      id: z.string().min(1).max(128),
+      name: z.string().max(120),
+      nodes: z.array(CanvasContextNodeSchema).max(80),
+      edges: z.array(CanvasContextEdgeSchema).max(160),
+    })
+    .optional(),
+});
+
 export const ChatRequestSchema = z.object({
   messages: z.array(ChatMessageSchema).min(1).max(30),
+  context: ChatContextSchema.optional(),
 });
