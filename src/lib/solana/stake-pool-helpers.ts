@@ -154,7 +154,7 @@ export async function buildSafeWithdrawSolInstruction(params: {
  * falling back cleanly to `fallbackApy` if unreachable.
  */
 export async function fetchLiveLstApy(
-  symbol: "JitoSOL" | "bSOL",
+  symbol: "JitoSOL" | "bSOL" | "INF" | "mSOL",
   fallbackApy: number,
 ): Promise<number> {
   return liveLstApyCache.getOrLoad(symbol, async () => {

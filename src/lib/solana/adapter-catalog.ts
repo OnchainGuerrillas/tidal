@@ -5,7 +5,7 @@
 // server-only adapter modules.
 
 import type { NodeCatalogItem } from "@/mock-data/workspace/types";
-import type { WidgetSchema } from "./types";
+import type { RiskTier, WidgetSchema } from "./types";
 
 /**
  * Registry of swap-eligible assets. Used by the Jupiter Ultra adapter to
@@ -50,9 +50,15 @@ export const SWAP_ASSETS: SwapAsset[] = [
     mint: "bSo13r4TkiE4KumL71LsHTPpL2euBYLFx6h9HP3piy1",
     decimals: 9,
   },
+  {
+    symbol: "INF",
+    mint: "5oVNBeEEQvYi1cX3ir8Dx5n1P7pdxydbGF2X4TxVusJm",
+    decimals: 9,
+  },
 ];
 
 export const SWAP_ASSET_SYMBOLS: string[] = SWAP_ASSETS.map((a) => a.symbol);
+export const LST_ASSET_SYMBOLS: string[] = ["JitoSOL", "bSOL", "mSOL", "INF"];
 
 export function getSwapAsset(symbol: string): SwapAsset | undefined {
   return SWAP_ASSETS.find((a) => a.symbol === symbol);
@@ -77,6 +83,9 @@ export type AdapterCatalogEntry = {
   // Used to translate user-entered decimal amounts into base units when
   // building the ExecutableNode's sourceAmount. SOL = 9, USDC = 6, etc.
   inputDecimals: number;
+  // Client-safe risk tier so NodesPanel, picker, and AI prompts share a
+  // single classification without importing server-only adapter modules.
+  riskTier: RiskTier;
 };
 
 const JITO_ENTRY: AdapterCatalogEntry = {
@@ -109,6 +118,7 @@ const JITO_ENTRY: AdapterCatalogEntry = {
     },
   ],
   inputDecimals: 9,
+  riskTier: "shallows",
 };
 
 const BLAZE_ENTRY: AdapterCatalogEntry = {
@@ -141,6 +151,7 @@ const BLAZE_ENTRY: AdapterCatalogEntry = {
     },
   ],
   inputDecimals: 9,
+  riskTier: "shallows",
 };
 
 const BLAZE_UNSTAKE_ENTRY: AdapterCatalogEntry = {
@@ -173,6 +184,7 @@ const BLAZE_UNSTAKE_ENTRY: AdapterCatalogEntry = {
     },
   ],
   inputDecimals: 9,
+  riskTier: "shallows",
 };
 
 const KAMINO_ENTRY: AdapterCatalogEntry = {
@@ -205,6 +217,7 @@ const KAMINO_ENTRY: AdapterCatalogEntry = {
     },
   ],
   inputDecimals: 6,
+  riskTier: "shallows",
 };
 
 const JITO_UNSTAKE_ENTRY: AdapterCatalogEntry = {
@@ -238,6 +251,7 @@ const JITO_UNSTAKE_ENTRY: AdapterCatalogEntry = {
   ],
   // JitoSOL has 9 decimals like SOL.
   inputDecimals: 9,
+  riskTier: "shallows",
 };
 
 const KAMINO_WITHDRAW_ENTRY: AdapterCatalogEntry = {
@@ -275,6 +289,7 @@ const KAMINO_WITHDRAW_ENTRY: AdapterCatalogEntry = {
   // Withdraw amount is in USDC base units (6 decimals), regardless of
   // upstream input shape.
   inputDecimals: 6,
+  riskTier: "shallows",
 };
 
 const KAMINO_REPAY_WITHDRAW_ENTRY: AdapterCatalogEntry = {
@@ -316,6 +331,7 @@ const KAMINO_REPAY_WITHDRAW_ENTRY: AdapterCatalogEntry = {
   ],
   // Repay amount is in USDC base units (6 decimals).
   inputDecimals: 6,
+  riskTier: "mid-depth",
 };
 
 const KAMINO_LEVERAGE_LOOP_ENTRY: AdapterCatalogEntry = {
@@ -377,6 +393,7 @@ const KAMINO_LEVERAGE_LOOP_ENTRY: AdapterCatalogEntry = {
   ],
   // SOL — initial collateral input is in lamports (9 decimals).
   inputDecimals: 9,
+  riskTier: "deep-water",
 };
 
 const KAMINO_BORROW_ENTRY: AdapterCatalogEntry = {
@@ -418,6 +435,7 @@ const KAMINO_BORROW_ENTRY: AdapterCatalogEntry = {
     },
   ],
   inputDecimals: 9,
+  riskTier: "mid-depth",
 };
 
 const JUPITER_SWAP_ENTRY: AdapterCatalogEntry = {
@@ -484,6 +502,173 @@ const JUPITER_SWAP_ENTRY: AdapterCatalogEntry = {
   // overrides it for adapter entries whose widgets include an asset-
   // selector keyed `inputAsset`.
   inputDecimals: 9,
+  riskTier: "shallows",
+};
+
+const JUPITER_LEND_SUPPLY_ENTRY: AdapterCatalogEntry = {
+  catalogItem: {
+    id: "jupiter-lend-usdc-supply",
+    title: "Lend USDC on Jupiter Lend",
+    description:
+      "Supply USDC into Jupiter Lend's Earn vault to receive yield-bearing jlUSDC and compare rates directly against Kamino.",
+    group: "strategy",
+    nodeKind: "strategy",
+    supportedInputAssets: ["USDC"],
+    primaryOutputAsset: "jlUSDC",
+    protocolLabel: "Jupiter Lend",
+    keywords: ["lend", "supply", "stablecoin", "jupiter", "jup", "earn", "jlusdc", "yield"],
+  },
+  actionLabel: "Supply USDC",
+  apyDisplay: "variable",
+  apyType: "earn",
+  outputAsset: "jlUSDC",
+  primaryHandleId: "next",
+  primaryHandleLabel: "Supplied jlUSDC",
+  widgets: [
+    {
+      key: "amount",
+      kind: "number",
+      label: "Amount to supply (USDC)",
+      min: 0,
+      default: 1,
+      required: true,
+    },
+  ],
+  inputDecimals: 6,
+  riskTier: "shallows",
+};
+
+const JUPITER_LEND_WITHDRAW_ENTRY: AdapterCatalogEntry = {
+  catalogItem: {
+    id: "jupiter-lend-usdc-withdraw",
+    title: "Withdraw USDC from Jupiter Lend",
+    description:
+      "Redeem jlUSDC shares from Jupiter Lend's Earn vault back into liquid USDC.",
+    group: "strategy",
+    nodeKind: "strategy",
+    supportedInputAssets: ["jlUSDC"],
+    primaryOutputAsset: "USDC",
+    protocolLabel: "Jupiter Lend",
+    keywords: ["withdraw", "redeem", "exit", "jupiter", "lend", "jlusdc", "usdc"],
+  },
+  actionLabel: "Withdraw USDC",
+  apyDisplay: "n/a",
+  apyType: "earn",
+  outputAsset: "USDC",
+  primaryHandleId: "next",
+  primaryHandleLabel: "Withdrawn USDC",
+  widgets: [
+    {
+      key: "amount",
+      kind: "number",
+      label: "Amount to withdraw (USDC)",
+      min: 0,
+      default: 1,
+      required: true,
+    },
+  ],
+  inputDecimals: 6,
+  riskTier: "shallows",
+};
+
+const SANCTUM_INF_STAKE_ENTRY: AdapterCatalogEntry = {
+  catalogItem: {
+    id: "sanctum-inf-stake",
+    title: "Stake SOL into Sanctum INF",
+    description:
+      "Convert SOL into Sanctum Infinity (INF), a multi-LST basket earning both staking rewards and LST swap trading fees.",
+    group: "strategy",
+    nodeKind: "strategy",
+    supportedInputAssets: ["SOL"],
+    primaryOutputAsset: "INF",
+    protocolLabel: "Sanctum",
+    keywords: ["stake", "sanctum", "infinity", "inf", "lst", "liquid staking", "yield"],
+  },
+  actionLabel: "Stake to INF",
+  apyDisplay: "~7.2%",
+  apyType: "earn",
+  outputAsset: "INF",
+  primaryHandleId: "next",
+  primaryHandleLabel: "INF position",
+  widgets: [
+    {
+      key: "amount",
+      kind: "number",
+      label: "Amount to stake (SOL)",
+      min: 0,
+      default: 0.01,
+      required: true,
+    },
+    {
+      key: "slippageBps",
+      kind: "number",
+      label: "Max slippage (basis points)",
+      min: 1,
+      max: 200,
+      default: 25,
+      required: false,
+    },
+  ],
+  inputDecimals: 9,
+  riskTier: "shallows",
+};
+
+const SANCTUM_LST_ROTATE_ENTRY: AdapterCatalogEntry = {
+  catalogItem: {
+    id: "sanctum-lst-rotate",
+    title: "Rotate LST via Sanctum",
+    description:
+      "Swap directly between Solana liquid staking tokens (JitoSOL, bSOL, mSOL, INF) via Sanctum's unified liquidity router without unstaking to SOL.",
+    group: "strategy",
+    nodeKind: "strategy",
+    supportedInputAssets: LST_ASSET_SYMBOLS,
+    primaryOutputAsset: "selected",
+    protocolLabel: "Sanctum",
+    keywords: ["rotate", "sanctum", "lst", "jitosol", "bsol", "msol", "inf", "rebalance"],
+  },
+  actionLabel: "Rotate LST",
+  apyDisplay: "rate-shop",
+  apyType: "earn",
+  outputAsset: "selected",
+  primaryHandleId: "next",
+  primaryHandleLabel: "Rotated LST",
+  widgets: [
+    {
+      key: "inputAsset",
+      kind: "asset-selector",
+      label: "From LST",
+      options: LST_ASSET_SYMBOLS,
+      default: "JitoSOL",
+      required: true,
+    },
+    {
+      key: "outputAsset",
+      kind: "asset-selector",
+      label: "To LST",
+      options: LST_ASSET_SYMBOLS,
+      default: "INF",
+      required: true,
+    },
+    {
+      key: "amount",
+      kind: "number",
+      label: "Amount",
+      min: 0,
+      default: 0.01,
+      required: true,
+    },
+    {
+      key: "slippageBps",
+      kind: "number",
+      label: "Max slippage (basis points)",
+      min: 1,
+      max: 200,
+      default: 25,
+      required: false,
+    },
+  ],
+  inputDecimals: 9,
+  riskTier: "shallows",
 };
 
 export const ADAPTER_CATALOG_ENTRIES: AdapterCatalogEntry[] = [
@@ -491,8 +676,12 @@ export const ADAPTER_CATALOG_ENTRIES: AdapterCatalogEntry[] = [
   JITO_UNSTAKE_ENTRY,
   BLAZE_ENTRY,
   BLAZE_UNSTAKE_ENTRY,
+  SANCTUM_INF_STAKE_ENTRY,
+  SANCTUM_LST_ROTATE_ENTRY,
   KAMINO_ENTRY,
   KAMINO_WITHDRAW_ENTRY,
+  JUPITER_LEND_SUPPLY_ENTRY,
+  JUPITER_LEND_WITHDRAW_ENTRY,
   KAMINO_BORROW_ENTRY,
   KAMINO_REPAY_WITHDRAW_ENTRY,
   KAMINO_LEVERAGE_LOOP_ENTRY,

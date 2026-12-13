@@ -65,7 +65,7 @@ async function readRate(): Promise<APYQuote | null> {
   return null;
 }
 
-type ResolvedSwap = {
+export type ResolvedSwap = {
   inputAsset: SwapAsset;
   outputAsset: SwapAsset;
   slippageBps: number;
@@ -240,6 +240,14 @@ async function buildTransaction(
  * before upstream borrow txs settle. Returns conservative `otherAmountThreshold`
  * as `expectedOutputAmount` so downstream iterations never overspend wallet SOL.
  */
+export async function buildJupiterRouteSwap(
+  params: BuildTransactionParams,
+  resolved: ResolvedSwap,
+  useConservativeMinOut = false,
+): Promise<BuildTransactionResult> {
+  return buildViaQuoteSwap(params, resolved, useConservativeMinOut);
+}
+
 export async function buildJupiterSwapLazy(
   params: BuildTransactionParams,
 ): Promise<BuildTransactionResult> {
