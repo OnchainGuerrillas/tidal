@@ -10,18 +10,26 @@ import { getTidalAccessToken } from "@/hooks/get-tidal-access-token";
 import { useTidalAuth } from "@/hooks/use-tidal-auth";
 import { useTidalWallets } from "@/hooks/use-tidal-wallets";
 import { PromptComposer } from "@/components/tidal/prompt-composer";
-import { ChatPromptComposer } from "@/components/workspace/panels/chat-prompt-composer";
+import {
+  ChatPromptComposer,
+  type ChatModelMode,
+} from "@/components/workspace/panels/chat-prompt-composer";
 import { FloatingPanelShell } from "@/components/workspace/floating-panel-shell";
 import { PanelShell } from "@/components/workspace/panels/panel-shell";
 import { StrategyComposeMessage } from "@/components/workspace/strategy-compose-message";
 import { isDesignMode } from "@/lib/app-mode";
 import { cn } from "@/lib/utils";
+import { getActiveRiskTierFilter } from "@/lib/workspace/risk-tier";
+import { usePreferenceProfile } from "@/providers/preference-profile-provider";
 import { useWorkspace } from "@/providers/workspace-provider";
 import {
   placeMutationsRelativeTo,
   type GraphMutation,
 } from "@/lib/workspace/mutations";
-import type { WorkspaceThread } from "@/mock-data/workspace/types";
+import type {
+  Workspace,
+  WorkspaceThread,
+} from "@/mock-data/workspace/types";
 import { composeDesignModeChatPrompt } from "@/mock-data/design-mode/chat-compose";
 import type { ComposeCardOutput } from "@/lib/workspace/compose-strategy-template";
 
@@ -36,9 +44,23 @@ type ChatPanelProps = {
 // Both compose tools render through the same card: the fixed-intent
 // composeStrategy and the synthesized composeGraph (Workstream #7).
 type ComposeToolType = "tool-composeStrategy" | "tool-composeGraph";
+type EditGraphToolType = "tool-editCanvasGraph";
+type ContextReadToolType =
+  | "tool-scanLiveYields"
+  | "tool-getWalletAndPositions"
+  | "tool-inspectCanvas";
+
+type EditCanvasCardOutput = {
+  valid: boolean;
+  summary: string;
+  changes: string[];
+  mutations: GraphMutation[];
+  warnings: string[];
+  errors: string[];
+};
 
 type ToolPart = {
-  type: ComposeToolType;
+  type: ComposeToolType | EditGraphToolType | ContextReadToolType;
   state?: string;
   output?: unknown;
   errorText?: string;
@@ -47,6 +69,73 @@ type ToolPart = {
 
 function isComposePart(type: string): type is ComposeToolType {
   return type === "tool-composeStrategy" || type === "tool-composeGraph";
+}
+
+function isEditGraphPart(type: string): type is EditGraphToolType {
+  return type === "tool-editCanvasGraph";
+}
+
+function isContextReadPart(type: string): type is ContextReadToolType {
+  return (
+    type === "tool-scanLiveYields" ||
+    type === "tool-getWalletAndPositions" ||
+    type === "tool-inspectCanvas"
+  );
+}
+
+function contextReadLabel(type: ContextReadToolType, done: boolean): string {
+  switch (type) {
+    case "tool-scanLiveYields":
+      return done ? "Scanned live Solana yields" : "Scanning live Solana yields…";
+    case "tool-getWalletAndPositions":
+      return done ? "Checked wallet & active positions" : "Reading wallet & positions…";
+    case "tool-inspectCanvas":
+      return done ? "Inspected workspace canvas" : "Inspecting workspace canvas…";
+  }
+}
+
+function serializeWorkspaceForChat(ws: Workspace) {
+  return {
+    id: ws.id,
+    name: ws.name,
+    nodes: ws.nodes.slice(0, 80).map((n) => {
+      const data = n.data as Record<string, unknown>;
+      const outputs = Array.isArray(data.outputs)
+        ? (data.outputs as Array<{ asset?: string }>)
+        : [];
+      return {
+        id: n.id,
+        type: n.type ?? "strategy",
+        title: typeof data.title === "string" ? data.title : undefined,
+        catalogItemId:
+          typeof data.catalogItemId === "string"
+            ? data.catalogItemId
+            : undefined,
+        protocol:
+          typeof data.protocol === "string" ? data.protocol : undefined,
+        inputAsset:
+          typeof data.inputAsset === "string" ? data.inputAsset : undefined,
+        outputAsset: outputs[0]?.asset,
+        widgetValues:
+          data.widgetValues && typeof data.widgetValues === "object"
+            ? (data.widgetValues as Record<string, unknown>)
+            : undefined,
+        splitA: typeof data.splitA === "number" ? data.splitA : undefined,
+        splitB: typeof data.splitB === "number" ? data.splitB : undefined,
+        amountMode:
+          typeof data.amountMode === "string" ? data.amountMode : undefined,
+        value: typeof data.value === "number" ? data.value : undefined,
+      };
+    }),
+    edges: ws.edges.slice(0, 160).map((e) => ({
+      id: e.id,
+      source: e.source,
+      sourceHandle: e.sourceHandle ?? null,
+      target: e.target,
+      asset:
+        e.data && typeof e.data.asset === "string" ? e.data.asset : undefined,
+    })),
+  };
 }
 
 type ChatDisplayMessage = {
@@ -64,14 +153,45 @@ export function ChatPanel({
 }: ChatPanelProps) {
   const { createBlankThread, applyGraphMutations, workspace, workspaces } =
     useWorkspace();
+  const { profile } = usePreferenceProfile();
+  const riskTier = getActiveRiskTierFilter(profile);
   const { ready, authenticated, login, logout } = useTidalAuth();
   const { wallets } = useTidalWallets();
   const [isHistoryOpen, setIsHistoryOpen] = useState(false);
   const [composerValue, setComposerValue] = useState("");
+  const [modelMode, setModelMode] = useState<ChatModelMode>("fast");
   const [designMessages, setDesignMessages] = useState<ChatDisplayMessage[]>([]);
   const [contextWorkspaceId, setContextWorkspaceId] = useState<string | null>(
     () => workspace.id
   );
+
+  const wallet = wallets[0];
+  const walletShort = wallet
+    ? `${wallet.address.slice(0, 4)}…${wallet.address.slice(-4)}`
+    : null;
+
+  const contextWorkspace =
+    contextWorkspaceId === null
+      ? null
+      : (workspaces.find((item) => item.id === contextWorkspaceId) ?? null);
+
+  // Latest-ref snapshot sent with every /api/chat request so Gemini 4 always
+  // receives the freshest wallet, risk preference, model tier, and attached canvas.
+  const chatContextRef = useRef({
+    modelMode,
+    walletAddress: wallet?.address,
+    riskTier,
+    contextWorkspace,
+  });
+  useEffect(() => {
+    chatContextRef.current = {
+      modelMode,
+      walletAddress: wallet?.address,
+      riskTier,
+      contextWorkspace,
+    };
+  }, [modelMode, wallet?.address, riskTier, contextWorkspace]);
+
   const chatTransport = useMemo(
     () =>
       new DefaultChatTransport({
@@ -87,25 +207,10 @@ export function ChatPanel({
     transport: chatTransport,
   });
   const appliedToolCallIds = useRef<Set<string>>(new Set());
-  // Latest-ref pattern: keep a fresh handle on workspace.nodes inside the
-  // mutation-apply effect without adding it to that effect's deps array.
-  // We want positioning to use the latest graph state at the moment of
-  // applying, but we don't want to re-run mutation application on every
-  // drag/edit. A separate sync effect keeps the ref current.
   const workspaceNodesRef = useRef(workspace.nodes);
   useEffect(() => {
-    workspaceNodesRef.current = workspace.nodes;
-  }, [workspace.nodes]);
-
-  const wallet = wallets[0];
-  const walletShort = wallet
-    ? `${wallet.address.slice(0, 4)}…${wallet.address.slice(-4)}`
-    : null;
-
-  const contextWorkspace =
-    contextWorkspaceId === null
-      ? null
-      : (workspaces.find((item) => item.id === contextWorkspaceId) ?? null);
+    workspaceNodesRef.current = (contextWorkspace ?? workspace).nodes;
+  }, [contextWorkspace, workspace]);
 
   const workspaceOptions = workspaces.map((item) => ({
     id: item.id,
@@ -120,7 +225,21 @@ export function ChatPanel({
     if (!authenticated) return;
 
     if (!isDesignMode) {
-      sendMessage({ text: value });
+      sendMessage(
+        { text: value },
+        {
+          body: {
+            context: {
+              modelMode,
+              ...(wallet?.address ? { walletPublicKey: wallet.address } : {}),
+              riskTier,
+              ...(contextWorkspace
+                ? { workspace: serializeWorkspaceForChat(contextWorkspace) }
+                : {}),
+            },
+          },
+        },
+      );
       return;
     }
 
@@ -152,15 +271,17 @@ export function ChatPanel({
     ]);
   };
 
-  // Apply composed-strategy mutations to the active workspace exactly once
-  // per tool call. Dedupe key falls back to messageId:partIndex when the
-  // tool part doesn't expose a toolCallId — keeps the effect idempotent
+  // Apply composed-strategy & incremental edit mutations to the active workspace
+  // exactly once per tool call. Dedupe key falls back to messageId:partIndex when
+  // the tool part doesn't expose a toolCallId — keeps the effect idempotent
   // across re-renders even if the AI SDK's part shape evolves.
   useEffect(() => {
     for (const message of displayMessages) {
       const parts = message.parts as ToolPart[];
       parts.forEach((part, partIndex) => {
-        if (!isComposePart(part.type)) return;
+        const compose = isComposePart(part.type);
+        const edit = isEditGraphPart(part.type);
+        if (!compose && !edit) return;
         if (part.state !== "output-available") return;
         const dedupeKey = part.toolCallId ?? `${message.id}:${partIndex}`;
         if (appliedToolCallIds.current.has(dedupeKey)) return;
@@ -168,14 +289,19 @@ export function ChatPanel({
           | { mutations: GraphMutation[]; valid?: boolean }
           | undefined;
         if (!output) return;
-        // Invalid synthesized graphs carry no mutations — mark applied so
-        // we don't reprocess, but don't touch the canvas.
-        if (output.valid !== false) {
-          const placedMutations = placeMutationsRelativeTo(
-            workspaceNodesRef.current,
-            output.mutations,
+        // Invalid synthesized graphs or empty edits carry no mutations — mark
+        // applied so we don't reprocess, without touching the canvas.
+        if (output.valid !== false && output.mutations.length > 0) {
+          const mutationsToApply = compose
+            ? placeMutationsRelativeTo(
+                workspaceNodesRef.current,
+                output.mutations,
+              )
+            : output.mutations;
+          applyGraphMutations(
+            mutationsToApply,
+            chatContextRef.current.contextWorkspace?.id,
           );
-          applyGraphMutations(placedMutations);
         }
         appliedToolCallIds.current.add(dedupeKey);
       });
@@ -211,6 +337,97 @@ export function ChatPanel({
                     role={message.role === "user" ? "user" : "ai"}
                   >
                     {part.text}
+                  </ChatMessage>
+                );
+              }
+              if (isContextReadPart(part.type)) {
+                const toolPart = part as ToolPart;
+                const done = toolPart.state === "output-available";
+                return (
+                  <div
+                    key={partIndex}
+                    className="inline-flex w-fit items-center gap-1.5 rounded-full border border-tidal-border/70 bg-background/40 px-2.5 py-1 text-[10px] text-tidal-muted"
+                  >
+                    <span
+                      className={cn(
+                        "h-1.5 w-1.5 rounded-full",
+                        done
+                          ? "bg-emerald-400"
+                          : "animate-pulse bg-tidal-accent",
+                      )}
+                    />
+                    {contextReadLabel(part.type, done)}
+                  </div>
+                );
+              }
+              if (isEditGraphPart(part.type)) {
+                const toolPart = part as ToolPart;
+                if (toolPart.state === "output-available" && toolPart.output) {
+                  const editOutput = toolPart.output as EditCanvasCardOutput;
+                  return (
+                    <div
+                      key={partIndex}
+                      className="rounded-xl border border-tidal-border bg-tidal-card/90 p-3 text-xs text-foreground shadow-sm"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-semibold text-foreground">
+                          {editOutput.valid ? "Canvas updated" : "Canvas edit blocked"}
+                        </span>
+                        <span
+                          className={cn(
+                            "rounded-full px-2 py-0.5 text-[10px] font-medium",
+                            editOutput.valid
+                              ? "bg-emerald-500/15 text-emerald-300"
+                              : "bg-red-500/15 text-red-300",
+                          )}
+                        >
+                          {editOutput.valid
+                            ? `${editOutput.changes.length} ${editOutput.changes.length === 1 ? "change" : "changes"}`
+                            : "Blocked"}
+                        </span>
+                      </div>
+                      {editOutput.summary ? (
+                        <p className="mt-1 text-[11px] text-tidal-muted">
+                          {editOutput.summary}
+                        </p>
+                      ) : null}
+                      {editOutput.changes.length > 0 ? (
+                        <ul className="mt-2 space-y-1 border-t border-tidal-border/60 pt-2 text-[11px] text-foreground/90">
+                          {editOutput.changes.map((change, idx) => (
+                            <li key={idx} className="flex items-start gap-1.5">
+                              <span className="mt-1 h-1 w-1 shrink-0 rounded-full bg-tidal-accent" />
+                              <span>{change}</span>
+                            </li>
+                          ))}
+                        </ul>
+                      ) : null}
+                      {editOutput.warnings.length > 0 ? (
+                        <ul className="mt-2 space-y-1 text-[11px] text-amber-300">
+                          {editOutput.warnings.map((w, idx) => (
+                            <li key={idx}>⚠ {w}</li>
+                          ))}
+                        </ul>
+                      ) : null}
+                      {editOutput.errors.length > 0 ? (
+                        <ul className="mt-2 space-y-1 text-[11px] text-red-300">
+                          {editOutput.errors.map((e, idx) => (
+                            <li key={idx}>✕ {e}</li>
+                          ))}
+                        </ul>
+                      ) : null}
+                    </div>
+                  );
+                }
+                if (toolPart.state === "output-error") {
+                  return (
+                    <ChatMessage key={partIndex} role="ai">
+                      Canvas edit failed: {toolPart.errorText ?? "unknown error"}
+                    </ChatMessage>
+                  );
+                }
+                return (
+                  <ChatMessage key={partIndex} role="ai">
+                    Updating canvas…
                   </ChatMessage>
                 );
               }
@@ -305,6 +522,8 @@ export function ChatPanel({
               setContextWorkspaceId(next?.id ?? null)
             }
             workspaces={workspaceOptions}
+            modelMode={modelMode}
+            onModelModeChange={setModelMode}
             onSubmit={(value) => {
               if (!authenticated) return;
               submitPrompt(value);
@@ -536,9 +755,10 @@ function ChatEmptyState({
         </div>
       </div>
       <div className="rounded-md border border-tidal-border/60 bg-background/30 px-3 py-2 text-[11px] leading-relaxed text-tidal-muted">
-        <span className="text-foreground">Available adapters: </span>
-        Jito (stake), Kamino (USDC supply), Jupiter Ultra (SOL ↔ USDC swap).
-        I&rsquo;ll never sign or submit anything — you click Run.
+        <span className="text-foreground">Powered by Gemini 4: </span>
+        Checks live yields, your wallet, and canvas across Jito, BlazeStake,
+        Kamino, and Jupiter. I never sign — you review the Flight Check and
+        click Run.
       </div>
     </div>
   );

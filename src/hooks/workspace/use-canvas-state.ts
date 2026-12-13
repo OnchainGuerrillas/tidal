@@ -90,6 +90,7 @@ type UpdateWorkspaceMeta = (
 
 type UseCanvasStateInput = {
   workspace: Workspace;
+  externalGraphRevision?: number;
   updateWorkspaceGraph: UpdateWorkspaceGraph;
   updateWorkspaceMeta: UpdateWorkspaceMeta;
 };
@@ -104,6 +105,7 @@ function getWorkspaceStorageKey(workspace: Workspace) {
 
 export function useCanvasState({
   workspace,
+  externalGraphRevision = 0,
   updateWorkspaceGraph,
   updateWorkspaceMeta,
 }: UseCanvasStateInput) {
@@ -151,31 +153,17 @@ export function useCanvasState({
     edgesRef.current = edges;
   }, [edges]);
 
-  // Sync externally-added nodes/edges (e.g., the chat panel calling
-  // applyGraphMutations after the AI composes a strategy) into local
-  // canvas state. The merge is intentionally append-only here — drag /
-  // edit changes still flow through persistGraph below, keeping both
-  // sides in lockstep without us clobbering in-flight user edits.
-  // Setting state in an effect is the right call: workspace.nodes is an
-  // upstream source of truth that occasionally produces additions the
-  // canvas didn't initiate, and the merge noops when there are no new
-  // ids (the early-return inside each updater enforces idempotence).
-  /* eslint-disable react-hooks/set-state-in-effect */
-  useEffect(() => {
-    setNodes((current) => {
-      const knownIds = new Set(current.map((n) => n.id));
-      const incoming = workspace.nodes.filter((n) => !knownIds.has(n.id));
-      if (incoming.length === 0) return current;
-      return [...current, ...incoming.map(cloneGraphNode)];
-    });
-    setEdges((current) => {
-      const knownIds = new Set(current.map((e) => e.id));
-      const incoming = workspace.edges.filter((e) => !knownIds.has(e.id));
-      if (incoming.length === 0) return current;
-      return [...current, ...incoming.map(cloneGraphEdge)];
-    });
-  }, [workspace.nodes, workspace.edges]);
-  /* eslint-enable react-hooks/set-state-in-effect */
+  // Bidirectional external sync: whenever externalGraphRevision bumps (from AI
+  // compose/edit mutations, workflow import, or DB hydration), replace local
+  // React Flow state with the authoritative workspace graph so in-place edits,
+  // replacements, and deletions reflect immediately without feedback loops or
+  // resetting the viewport.
+  const [syncedRevision, setSyncedRevision] = useState(externalGraphRevision);
+  if (externalGraphRevision !== syncedRevision) {
+    setSyncedRevision(externalGraphRevision);
+    setNodes(workspace.nodes.map(cloneGraphNode));
+    setEdges(workspace.edges.map(cloneGraphEdge));
+  }
 
   const persistGraph = useCallback(
     (nextNodes: WorkspaceGraphNode[], nextEdges: WorkspaceGraphEdge[]) => {

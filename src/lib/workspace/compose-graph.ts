@@ -1,15 +1,8 @@
-// Real strategy composition (Workstream #7).
+// Real strategy composition (Workstream #7 + Sprint 2 Split/Amount support).
 //
-// Where compose-strategy-template.ts maps one of four fixed intents to a
-// hardcoded graph, this module lets the agent *synthesize* an arbitrary
-// multi-node strategy: it emits a GraphSpec (nodes referencing adapter
-// catalogItemIds + edges between them), and buildComposeGraph validates
-// asset compatibility, orders + lays out the DAG, and materializes the
-// same canvas-graph + executable-plan shape the runner already consumes.
-//
-// Pure TypeScript, no AI and no server-only deps — unit-testable in
-// isolation. The AI tool (src/lib/ai/tools/compose-graph.ts) is a thin
-// wrapper that validates the spec with Zod and calls buildComposeGraph.
+// Lets the AI synthesize arbitrary multi-node DAG strategies — including
+// protocol adapters AND compute routing nodes (`split` and `amount`) — while
+// enforcing strict asset compatibility, acyclicity, and non-double-spend fan-out.
 
 import {
   ADAPTER_CATALOG_ENTRIES,
@@ -20,6 +13,7 @@ import {
 } from "@/lib/solana/adapter-catalog";
 import {
   EDGE_STYLE_MAIN,
+  newId,
   serializeExecutableNode,
   strategyNodeFromAdapter,
   type SerializableExecutableNode,
@@ -30,16 +24,18 @@ import type {
 } from "@/lib/workspace/graph-exec";
 import type { GraphMutation } from "@/lib/workspace/mutations";
 import type {
-  StrategyNodeType,
+  AmountNodeType,
+  SplitNodeType,
   WorkspaceGraphEdge,
+  WorkspaceGraphNode,
 } from "@/mock-data/workspace/types";
 
-// Widget keys that the Jupiter swap entry uses to declare a dynamic
-// input/output asset. For every other adapter the input/output assets are
-// fixed on the catalog entry.
 const SWAP_INPUT_KEY = "inputAsset";
 const SWAP_OUTPUT_KEY = "outputAsset";
 const AMOUNT_KEY = "amount";
+
+export const SPLIT_CATALOG_ID = "split";
+export const AMOUNT_CATALOG_ID = "amount";
 
 // ---------------------------------------------------------------------------
 // Agent-facing manifest
@@ -57,6 +53,7 @@ export type AdapterManifestEntry = {
   catalogItemId: string;
   title: string;
   protocol: string;
+  riskTier: string;
   inputAssets: string[];
   outputAsset: string;
   description: string;
@@ -64,22 +61,17 @@ export type AdapterManifestEntry = {
 };
 
 function manifestOutputAsset(entry: AdapterCatalogEntry): string {
-  // Jupiter swap's output is whatever the outputAsset widget selects.
   return entry.outputAsset === "selected"
     ? "(set via outputAsset widget)"
     : entry.outputAsset;
 }
 
-/**
- * The adapter vocabulary the agent reasons over when composing. Derived
- * from ADAPTER_CATALOG_ENTRIES so it can never drift from what the runner
- * can actually execute.
- */
 export function getAdapterManifest(): AdapterManifestEntry[] {
   return ADAPTER_CATALOG_ENTRIES.map((entry) => ({
     catalogItemId: entry.catalogItem.id,
     title: entry.catalogItem.title,
     protocol: entry.catalogItem.protocolLabel ?? entry.catalogItem.title,
+    riskTier: entry.riskTier,
     inputAssets: [...entry.catalogItem.supportedInputAssets],
     outputAsset: manifestOutputAsset(entry),
     description: entry.catalogItem.description,
@@ -93,23 +85,23 @@ export function getAdapterManifest(): AdapterManifestEntry[] {
   }));
 }
 
-/**
- * Compact text rendering of the manifest for injection into the system
- * prompt. One line per adapter plus its widget keys, so the agent knows
- * exactly which catalogItemIds and assets it can wire together.
- */
 export function formatManifestForPrompt(): string {
-  return getAdapterManifest()
-    .map((m) => {
-      const widgetList = m.widgets
-        .map((w) => {
-          const opts = w.options ? `=${w.options.join("|")}` : "";
-          return `${w.key}${opts}${w.required ? "*" : ""}`;
-        })
-        .join(", ");
-      return `- ${m.catalogItemId} | ${m.protocol} | in: ${m.inputAssets.join("/")} -> out: ${m.outputAsset} | widgets: ${widgetList}\n    ${m.description}`;
-    })
-    .join("\n");
+  const adapterLines = getAdapterManifest().map((m) => {
+    const widgetList = m.widgets
+      .map((w) => {
+        const opts = w.options ? `=${w.options.join("|")}` : "";
+        return `${w.key}${opts}${w.required ? "*" : ""}`;
+      })
+      .join(", ");
+    return `- ${m.catalogItemId} | ${m.protocol} (${m.riskTier}) | in: ${m.inputAssets.join("/")} -> out: ${m.outputAsset} | widgets: ${widgetList}\n    ${m.description}`;
+  });
+
+  const computeLines = [
+    `- split | Routing (compute) | in: any upstream asset -> out: same asset on handle "a" (splitA%) and handle "b" (splitB%) | widgets: splitA*, splitB*\n    Branch a single upstream output across two downstream paths without double-spending. Set edge sourceHandle to "a" or "b".`,
+    `- amount | Routing (compute) | in: any upstream asset -> out: same asset (percentage%) | widgets: percentage*\n    Scale an upstream output by a percentage (1-100) before routing downstream.`,
+  ];
+
+  return [...adapterLines, ...computeLines].join("\n");
 }
 
 // ---------------------------------------------------------------------------
@@ -117,16 +109,15 @@ export function formatManifestForPrompt(): string {
 // ---------------------------------------------------------------------------
 
 export type GraphSpecNode = {
-  /** Agent-chosen handle for cross-referencing in edges, e.g. "n1". */
   ref: string;
   catalogItemId: string;
-  /** Widget values keyed by WidgetSchema.key. Numbers are decimal units. */
   widgets?: Record<string, unknown>;
 };
 
 export type GraphSpecEdge = {
   from: string;
   to: string;
+  sourceHandle?: "a" | "b" | "next";
 };
 
 export type GraphSpec = {
@@ -135,7 +126,6 @@ export type GraphSpec = {
   summary: string;
   rationale: string;
   riskTier: string;
-  /** Optional; protocols are derived from the nodes for accuracy. */
   protocols?: string[];
 };
 
@@ -150,9 +140,7 @@ export type ComposeGraphOutput = {
     nodes: SerializableExecutableNode[];
     edges: ExecutableEdge[];
   };
-  /** Advisory issues (e.g. asset mismatch) — graph still materializes. */
   warnings: string[];
-  /** Fatal issues — when non-empty, valid is false and nothing materializes. */
   errors: string[];
 };
 
@@ -168,7 +156,6 @@ function asString(value: unknown): string | undefined {
   return typeof value === "string" && value.length > 0 ? value : undefined;
 }
 
-/** The asset a node emits on its primary output handle. */
 function resolveOutputAsset(
   entry: AdapterCatalogEntry,
   widgets: Record<string, unknown>,
@@ -180,7 +167,6 @@ function resolveOutputAsset(
   return entry.outputAsset;
 }
 
-/** The asset(s) a node will accept on its input. */
 function resolveAcceptedInputs(
   entry: AdapterCatalogEntry,
   widgets: Record<string, unknown>,
@@ -192,7 +178,6 @@ function resolveAcceptedInputs(
   return [...entry.catalogItem.supportedInputAssets];
 }
 
-/** Decimals of a node's input asset, used to base-unit the source amount. */
 function resolveInputDecimals(
   entry: AdapterCatalogEntry,
   widgets: Record<string, unknown>,
@@ -219,7 +204,6 @@ function resolveInputSymbol(
 }
 
 function formatAmount(value: number): string {
-  // Trim float noise and trailing zeros: 0.0100 -> "0.01", 1.0 -> "1".
   return Number.parseFloat(value.toFixed(6)).toString();
 }
 
@@ -235,6 +219,89 @@ function uniqueInOrder(values: string[]): string[] {
   return out;
 }
 
+function isComputeCatalogId(id: string): boolean {
+  return id === SPLIT_CATALOG_ID || id === AMOUNT_CATALOG_ID;
+}
+
+function buildSplitCanvasNode(params: {
+  position: { x: number; y: number };
+  asset: string;
+  splitA: number;
+  splitB: number;
+}): SplitNodeType {
+  return {
+    id: newId("split"),
+    type: "split",
+    position: params.position,
+    data: {
+      nodeKind: "split",
+      title: `${params.asset} split`,
+      summary: `Split ${params.asset} ${params.splitA}% / ${params.splitB}% across two downstream paths.`,
+      status: "draft",
+      acceptedAssets: [params.asset],
+      outputs: [
+        {
+          id: "a",
+          label: "Path A",
+          asset: params.asset,
+          kind: "primary",
+          compatibleNodeTypes: ["amount", "strategy", "split", "destination"],
+          amountLabel: `${params.splitA}% ${params.asset}`,
+        },
+        {
+          id: "b",
+          label: "Path B",
+          asset: params.asset,
+          kind: "primary",
+          compatibleNodeTypes: ["amount", "strategy", "split", "destination"],
+          amountLabel: `${params.splitB}% ${params.asset}`,
+        },
+      ],
+      holdingsLabel: `${params.splitA}% / ${params.splitB}% ${params.asset}`,
+      draftState: { hasChanges: true, changedFields: ["composed-by-ai"] },
+      splitA: params.splitA,
+      splitB: params.splitB,
+      asset: params.asset,
+    },
+  };
+}
+
+function buildAmountCanvasNode(params: {
+  position: { x: number; y: number };
+  asset: string;
+  percentage: number;
+}): AmountNodeType {
+  return {
+    id: newId("amount"),
+    type: "amount",
+    position: params.position,
+    data: {
+      nodeKind: "amount",
+      title: `${params.asset} amount`,
+      summary: `Route ${params.percentage}% of incoming ${params.asset} downstream.`,
+      status: "draft",
+      acceptedAssets: [params.asset],
+      outputs: [
+        {
+          id: "next",
+          label: "Selected amount",
+          asset: params.asset,
+          kind: "primary",
+          compatibleNodeTypes: ["strategy", "split", "destination"],
+          amountLabel: `${params.percentage}% ${params.asset}`,
+        },
+      ],
+      holdingsLabel: `${params.percentage}% ${params.asset}`,
+      draftState: { hasChanges: true, changedFields: ["composed-by-ai"] },
+      sourceAsset: params.asset,
+      amountLabel: `${params.percentage}% ${params.asset}`,
+      amountMode: "percent",
+      value: params.percentage,
+      maxAmountLabel: `100% ${params.asset}`,
+    },
+  };
+}
+
 // ---------------------------------------------------------------------------
 // Builder
 // ---------------------------------------------------------------------------
@@ -242,7 +309,7 @@ function uniqueInOrder(values: string[]): string[] {
 export function buildComposeGraph(spec: GraphSpec): ComposeGraphOutput {
   const errors: string[] = [];
   const warnings: string[] = [];
-  const edges = spec.edges ?? [];
+  const rawEdges = spec.edges ?? [];
 
   const fail = (): ComposeGraphOutput => ({
     valid: false,
@@ -261,16 +328,19 @@ export function buildComposeGraph(spec: GraphSpec): ComposeGraphOutput {
     return fail();
   }
 
-  // 1. Unique refs.
+  // 1. Unique refs & node index.
   const refSeen = new Set<string>();
+  const nodeByRef = new Map<string, GraphSpecNode>();
   for (const n of spec.nodes) {
     if (refSeen.has(n.ref)) errors.push(`duplicate node ref "${n.ref}"`);
     refSeen.add(n.ref);
+    nodeByRef.set(n.ref, n);
   }
 
-  // 2. Resolve catalog entries.
+  // 2. Resolve catalog entries (adapters + split/amount compute nodes).
   const entryByRef = new Map<string, AdapterCatalogEntry>();
   for (const n of spec.nodes) {
+    if (isComputeCatalogId(n.catalogItemId)) continue;
     const entry = getAdapterCatalogEntry(n.catalogItemId);
     if (!entry) {
       errors.push(
@@ -282,7 +352,7 @@ export function buildComposeGraph(spec: GraphSpec): ComposeGraphOutput {
   }
 
   // 3. Edges must reference known refs.
-  for (const e of edges) {
+  for (const e of rawEdges) {
     if (!refSeen.has(e.from)) {
       errors.push(`edge references unknown source ref "${e.from}"`);
     }
@@ -293,7 +363,7 @@ export function buildComposeGraph(spec: GraphSpec): ComposeGraphOutput {
 
   if (errors.length > 0) return fail();
 
-  // 4. Topological order + depth via Kahn's algorithm (also cycle check).
+  // 4. Topological order + depth via Kahn's algorithm (cycle check).
   const indegree = new Map<string, number>();
   const adjacency = new Map<string, string[]>();
   const depth = new Map<string, number>();
@@ -302,7 +372,7 @@ export function buildComposeGraph(spec: GraphSpec): ComposeGraphOutput {
     adjacency.set(n.ref, []);
     depth.set(n.ref, 0);
   }
-  for (const e of edges) {
+  for (const e of rawEdges) {
     adjacency.get(e.from)?.push(e.to);
     indegree.set(e.to, (indegree.get(e.to) ?? 0) + 1);
   }
@@ -326,38 +396,131 @@ export function buildComposeGraph(spec: GraphSpec): ComposeGraphOutput {
     return fail();
   }
 
-  const widgetsOf = (ref: string): Record<string, unknown> =>
-    spec.nodes.find((n) => n.ref === ref)?.widgets ?? {};
+  // 5. Assign default split handles & enforce non-double-spend fan-out.
+  const outgoingCountByRef = new Map<string, number>();
+  const splitAssignCount = new Map<string, number>();
+  const normalizedEdges: Array<GraphSpecEdge & { resolvedHandle: string }> =
+    rawEdges.map((e) => {
+      outgoingCountByRef.set(e.from, (outgoingCountByRef.get(e.from) ?? 0) + 1);
+      const srcNode = nodeByRef.get(e.from)!;
+      if (srcNode.catalogItemId === SPLIT_CATALOG_ID) {
+        const idx = splitAssignCount.get(e.from) ?? 0;
+        splitAssignCount.set(e.from, idx + 1);
+        const handle =
+          e.sourceHandle === "a" || e.sourceHandle === "b"
+            ? e.sourceHandle
+            : idx === 0
+              ? "a"
+              : "b";
+        return { ...e, resolvedHandle: handle };
+      }
+      return { ...e, resolvedHandle: "next" };
+    });
 
-  // 5. Asset compatibility & widget validation (hard errors so invalid
-  //    graphs never materialize or execute on mainnet).
-  for (const e of edges) {
-    const srcEntry = entryByRef.get(e.from) as AdapterCatalogEntry;
-    const tgtEntry = entryByRef.get(e.to) as AdapterCatalogEntry;
-    const out = resolveOutputAsset(srcEntry, widgetsOf(e.from));
-    const accepted = resolveAcceptedInputs(tgtEntry, widgetsOf(e.to));
-    if (!accepted.includes(out)) {
+  for (const [ref, count] of outgoingCountByRef) {
+    const srcNode = nodeByRef.get(ref)!;
+    if (srcNode.catalogItemId !== SPLIT_CATALOG_ID && count > 1) {
       errors.push(
-        `edge ${e.from}->${e.to}: ${srcEntry.catalogItem.title} outputs ${out} but ${tgtEntry.catalogItem.title} accepts ${accepted.join("/")} — insert a swap or fix the wiring`,
+        `node "${ref}" fans out to ${count} targets without a split node — insert a "split" node to divide the output without double-spending`,
+      );
+    }
+    if (srcNode.catalogItemId === SPLIT_CATALOG_ID && count > 2) {
+      errors.push(
+        `split node "${ref}" supports at most 2 outgoing branches ("a" and "b"), got ${count}`,
       );
     }
   }
 
-  for (const n of spec.nodes) {
+  // 6. Topological asset propagation & strict compatibility + widget checks.
+  const outputAssetByRef = new Map<string, string>();
+  const incomingRefsByRef = new Map<string, string[]>();
+  for (const e of normalizedEdges) {
+    const list = incomingRefsByRef.get(e.to) ?? [];
+    list.push(e.from);
+    incomingRefsByRef.set(e.to, list);
+  }
+
+  for (const ref of topo) {
+    const n = nodeByRef.get(ref)!;
     const widgets = n.widgets ?? {};
+    const incoming = incomingRefsByRef.get(ref) ?? [];
+    const incomingAssets = incoming
+      .map((src) => outputAssetByRef.get(src))
+      .filter((a): a is string => Boolean(a));
+    const uniqueIncoming = Array.from(new Set(incomingAssets));
+
+    if (uniqueIncoming.length > 1) {
+      errors.push(
+        `node "${ref}" merges incompatible incoming assets (${uniqueIncoming.join(" + ")}) — add a swap first`,
+      );
+    }
+
+    if (n.catalogItemId === SPLIT_CATALOG_ID) {
+      if (incoming.length === 0) {
+        errors.push(
+          `split node "${ref}" must have an upstream adapter node feeding it (cannot be a root node)`,
+        );
+      }
+      const splitA = typeof widgets.splitA === "number" ? widgets.splitA : 50;
+      const splitB = typeof widgets.splitB === "number" ? widgets.splitB : 50;
+      if (
+        !Number.isFinite(splitA) ||
+        !Number.isFinite(splitB) ||
+        splitA < 0 ||
+        splitB < 0 ||
+        splitA + splitB <= 0
+      ) {
+        errors.push(`split node "${ref}" must have positive splitA/splitB ratios`);
+      }
+      if (uniqueIncoming[0]) {
+        outputAssetByRef.set(ref, uniqueIncoming[0]);
+      }
+      continue;
+    }
+
+    if (n.catalogItemId === AMOUNT_CATALOG_ID) {
+      if (incoming.length === 0) {
+        errors.push(
+          `amount node "${ref}" must have an upstream node feeding it (cannot be a root node)`,
+        );
+      }
+      const pct = typeof widgets.percentage === "number" ? widgets.percentage : 50;
+      if (!Number.isFinite(pct) || pct <= 0 || pct > 100) {
+        errors.push(`amount node "${ref}" percentage must be between 1 and 100`);
+      }
+      if (uniqueIncoming[0]) {
+        outputAssetByRef.set(ref, uniqueIncoming[0]);
+      }
+      continue;
+    }
+
+    const entry = entryByRef.get(ref)!;
     const inAsset = asString(widgets[SWAP_INPUT_KEY]);
     const outAsset = asString(widgets[SWAP_OUTPUT_KEY]);
     if (inAsset && outAsset && inAsset === outAsset) {
       errors.push(
-        `node ${n.ref}: swap inputAsset and outputAsset must differ (both are ${inAsset})`,
+        `node ${ref}: swap inputAsset and outputAsset must differ (both are ${inAsset})`,
       );
     }
+
+    const accepted = resolveAcceptedInputs(entry, widgets);
+    for (const srcRef of incoming) {
+      const out = outputAssetByRef.get(srcRef);
+      if (out && !accepted.includes(out)) {
+        const srcEntry = entryByRef.get(srcRef);
+        const srcLabel = srcEntry?.catalogItem.title ?? srcRef;
+        errors.push(
+          `edge ${srcRef}->${ref}: ${srcLabel} outputs ${out} but ${entry.catalogItem.title} accepts ${accepted.join("/")} — insert a swap or fix the wiring`,
+        );
+      }
+    }
+
+    outputAssetByRef.set(ref, resolveOutputAsset(entry, widgets));
   }
 
   if (errors.length > 0) return fail();
 
-  // 6. Synthesize canvas + executable nodes. Layout: x by topological depth,
-  //    y stacking siblings at the same depth.
+  // 7. Layout left-to-right by topological depth.
   const byDepth = new Map<number, string[]>();
   for (const n of spec.nodes) {
     const d = depth.get(n.ref) ?? 0;
@@ -369,21 +532,46 @@ export function buildComposeGraph(spec: GraphSpec): ComposeGraphOutput {
   const X0 = 200;
   const X_GAP = 360;
   const Y0 = 200;
-  const Y_GAP = 170;
+  const Y_GAP = 220;
   for (const [d, refs] of byDepth) {
     refs.forEach((ref, i) => {
       positionByRef.set(ref, { x: X0 + d * X_GAP, y: Y0 + i * Y_GAP });
     });
   }
 
-  const hasIncoming = new Set(edges.map((e) => e.to));
+  // 8. Synthesize canvas + executable nodes.
+  const hasIncoming = new Set(normalizedEdges.map((e) => e.to));
   const idByRef = new Map<string, string>();
-  const canvasNodes: StrategyNodeType[] = [];
+  const canvasNodes: WorkspaceGraphNode[] = [];
   const executableNodes: ExecutableNode[] = [];
 
   for (const n of spec.nodes) {
-    const entry = entryByRef.get(n.ref) as AdapterCatalogEntry;
     const widgets = n.widgets ?? {};
+    const position = positionByRef.get(n.ref) ?? { x: X0, y: Y0 };
+
+    if (n.catalogItemId === SPLIT_CATALOG_ID) {
+      const splitA = typeof widgets.splitA === "number" ? Math.round(widgets.splitA) : 50;
+      const splitB = typeof widgets.splitB === "number" ? Math.round(widgets.splitB) : 50;
+      const asset = outputAssetByRef.get(n.ref) ?? "SOL";
+      const node = buildSplitCanvasNode({ position, asset, splitA, splitB });
+      idByRef.set(n.ref, node.id);
+      canvasNodes.push(node);
+      executableNodes.push({ id: node.id, kind: "split", splitA, splitB });
+      continue;
+    }
+
+    if (n.catalogItemId === AMOUNT_CATALOG_ID) {
+      const percentage =
+        typeof widgets.percentage === "number" ? Math.round(widgets.percentage) : 50;
+      const asset = outputAssetByRef.get(n.ref) ?? "SOL";
+      const node = buildAmountCanvasNode({ position, asset, percentage });
+      idByRef.set(n.ref, node.id);
+      canvasNodes.push(node);
+      executableNodes.push({ id: node.id, kind: "amount", percentage });
+      continue;
+    }
+
+    const entry = entryByRef.get(n.ref)!;
     const isEntry = !hasIncoming.has(n.ref);
 
     let sourceAmount: bigint | undefined;
@@ -412,7 +600,7 @@ export function buildComposeGraph(spec: GraphSpec): ComposeGraphOutput {
 
     const node = strategyNodeFromAdapter({
       catalogItemId: n.catalogItemId,
-      position: positionByRef.get(n.ref) ?? { x: X0, y: Y0 },
+      position,
       sourceAmountLabel,
       widgetValues: widgets,
     });
@@ -427,32 +615,51 @@ export function buildComposeGraph(spec: GraphSpec): ComposeGraphOutput {
     });
   }
 
-  // 7. Synthesize edges (canvas + executable) now that ids exist.
+  // 9. Synthesize edges (canvas + executable).
   const canvasEdges: WorkspaceGraphEdge[] = [];
   const executableEdges: ExecutableEdge[] = [];
-  for (const e of edges) {
+  for (const e of normalizedEdges) {
     const sourceId = idByRef.get(e.from) as string;
     const targetId = idByRef.get(e.to) as string;
-    const srcEntry = entryByRef.get(e.from) as AdapterCatalogEntry;
-    const asset = resolveOutputAsset(srcEntry, widgetsOf(e.from));
+    const asset = outputAssetByRef.get(e.from) ?? "SOL";
+    const srcNode = nodeByRef.get(e.from)!;
+    let label = asset;
+    if (srcNode.catalogItemId === SPLIT_CATALOG_ID) {
+      const w = srcNode.widgets ?? {};
+      const pct =
+        e.resolvedHandle === "a"
+          ? typeof w.splitA === "number"
+            ? w.splitA
+            : 50
+          : typeof w.splitB === "number"
+            ? w.splitB
+            : 50;
+      label = `${pct}% ${asset}`;
+    }
+
     canvasEdges.push({
-      id: `e-${sourceId}-${targetId}`,
+      id: `e-${sourceId}-${e.resolvedHandle}-${targetId}`,
       source: sourceId,
-      sourceHandle: "next",
+      sourceHandle: e.resolvedHandle,
       target: targetId,
       type: "asset",
-      data: { asset },
+      data: { asset: label },
       style: EDGE_STYLE_MAIN,
       animated: true,
     });
-    executableEdges.push({ source: sourceId, target: targetId, asset });
+    executableEdges.push({
+      source: sourceId,
+      sourceHandle: e.resolvedHandle,
+      target: targetId,
+      asset,
+    });
   }
 
   const protocols = uniqueInOrder(
-    topo.map((ref) => {
-      const item = (entryByRef.get(ref) as AdapterCatalogEntry).catalogItem;
-      return item.protocolLabel ?? item.title;
-    }),
+    topo
+      .map((ref) => entryByRef.get(ref))
+      .filter((e): e is AdapterCatalogEntry => Boolean(e))
+      .map((e) => e.catalogItem.protocolLabel ?? e.catalogItem.title),
   );
 
   const mutations: GraphMutation[] = [

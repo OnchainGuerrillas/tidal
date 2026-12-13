@@ -56,6 +56,11 @@ type WorkspaceContextValue = {
     mutations: GraphMutation[],
     workspaceId?: string
   ) => { warnings: string[] };
+  replaceWorkspaceGraph: (
+    nodes: WorkspaceGraphNode[],
+    edges: WorkspaceGraphEdge[],
+    workspaceId?: string
+  ) => void;
   updateWorkspaceMeta: (
     workspaceId: string,
     updates: Partial<
@@ -66,6 +71,12 @@ type WorkspaceContextValue = {
   createBlankThread: (workspaceId?: string) => void;
   resolveDbWorkspaceId: (workspaceId: string) => string | null;
   resolveGraphVersion: (workspaceId: string) => number | null;
+  /**
+   * Monotonic counter incremented ONLY on external graph mutations (AI edits,
+   * workflow import, DB hydration) so useCanvasState performs full bidirectional
+   * sync without reacting to its own local drag/widget saves.
+   */
+  externalGraphRevision: number;
 };
 
 const WorkspaceContext = createContext<WorkspaceContextValue | null>(null);
@@ -170,6 +181,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const [workspaces, setWorkspaces] = useState<Workspace[]>(() =>
     isDesignMode ? designModeSeedWorkspaces.map(cloneWorkspace) : [],
   );
+  const [externalGraphRevision, setExternalGraphRevision] = useState(0);
   const workspacesRef = useRef<Workspace[]>(workspaces);
   useEffect(() => {
     workspacesRef.current = workspaces;
@@ -258,6 +270,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       const synthesized = workspaceFromDbRow(activeDbWorkspace, dbNodes, dbEdges);
       return [synthesized, ...current];
     });
+    setExternalGraphRevision((r) => r + 1);
   }, [graphState, activeDbWorkspace]);
 
   // Keep local workspace list synchronized with DB workspace rows (additions,
@@ -538,6 +551,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
         workspacesRef.current = next;
         return next;
       });
+      setExternalGraphRevision((r) => r + 1);
 
       if (isAuthedMode) {
         const dbUuid = slugToDbUuidRef.current.get(targetWorkspaceId);
@@ -547,6 +561,43 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       }
 
       return { warnings: applied.warnings };
+    },
+    [resolvedActiveId, isAuthedMode, saveGraph],
+  );
+
+  const replaceWorkspaceGraph = useCallback(
+    (
+      nodes: WorkspaceGraphNode[],
+      edges: WorkspaceGraphEdge[],
+      workspaceId?: string,
+    ) => {
+      const targetWorkspaceId = workspaceId ?? resolvedActiveId;
+      if (!targetWorkspaceId) return;
+
+      const clonedNodes = nodes.map((node) => cloneNode(node));
+      const clonedEdges = edges.map((edge) => ({
+        ...edge,
+        style: edge.style ? { ...edge.style } : undefined,
+        data: edge.data ? { ...edge.data } : undefined,
+      }));
+
+      setWorkspaces((currentWorkspaces) => {
+        const next = currentWorkspaces.map((workspace) =>
+          workspace.id === targetWorkspaceId
+            ? { ...workspace, nodes: clonedNodes, edges: clonedEdges }
+            : workspace,
+        );
+        workspacesRef.current = next;
+        return next;
+      });
+      setExternalGraphRevision((r) => r + 1);
+
+      if (isAuthedMode) {
+        const dbUuid = slugToDbUuidRef.current.get(targetWorkspaceId);
+        if (dbUuid) {
+          saveGraph(clonedNodes, clonedEdges, undefined, dbUuid);
+        }
+      }
     },
     [resolvedActiveId, isAuthedMode, saveGraph],
   );
@@ -638,11 +689,13 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       renameWorkspace,
       updateWorkspaceGraph,
       applyGraphMutations,
+      replaceWorkspaceGraph,
       updateWorkspaceMeta,
       setActiveThreadId,
       createBlankThread,
       resolveDbWorkspaceId,
       resolveGraphVersion,
+      externalGraphRevision,
     }),
     [
       workspaces,
@@ -655,11 +708,13 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       renameWorkspace,
       updateWorkspaceGraph,
       applyGraphMutations,
+      replaceWorkspaceGraph,
       updateWorkspaceMeta,
       setActiveThreadId,
       createBlankThread,
       resolveDbWorkspaceId,
       resolveGraphVersion,
+      externalGraphRevision,
     ],
   );
 

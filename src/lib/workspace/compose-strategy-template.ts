@@ -55,12 +55,25 @@ export type ComposeStrategyOutput = {
 // ExecutableNode contains a bigint, which doesn't serialize over JSON. We
 // emit raw-string amounts and let the client convert when wiring into the
 // runner.
-export type SerializableExecutableNode = {
-  id: string;
-  catalogItemId: string;
-  widgets: Record<string, unknown>;
-  sourceAmount?: string;
-};
+export type SerializableExecutableNode =
+  | {
+      id: string;
+      kind?: "adapter";
+      catalogItemId: string;
+      widgets: Record<string, unknown>;
+      sourceAmount?: string;
+    }
+  | {
+      id: string;
+      kind: "split";
+      splitA: number;
+      splitB: number;
+    }
+  | {
+      id: string;
+      kind: "amount";
+      percentage: number;
+    };
 
 /**
  * The minimal output shape the compose card (StrategyComposeMessage) needs
@@ -417,16 +430,24 @@ const TEMPLATES: Record<StrategyIntent, StrategyTemplate> = {
 export function serializeExecutableNode(
   node: ExecutableNode,
 ): SerializableExecutableNode {
-  // AI compose templates only emit adapter nodes today (no Splits in
-  // canonical strategy intents). Narrow defensively in case a future
-  // template adds compute-only nodes.
-  if (node.kind !== "adapter") {
-    throw new Error(
-      `compose-strategy: unexpected non-adapter executable node "${node.id}" of kind "${node.kind}"`,
-    );
+  if (node.kind === "split") {
+    return {
+      id: node.id,
+      kind: "split",
+      splitA: node.splitA,
+      splitB: node.splitB,
+    };
+  }
+  if (node.kind === "amount") {
+    return {
+      id: node.id,
+      kind: "amount",
+      percentage: node.percentage,
+    };
   }
   return {
     id: node.id,
+    kind: "adapter",
     catalogItemId: node.catalogItemId,
     widgets: node.widgets,
     sourceAmount:
